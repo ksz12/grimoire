@@ -162,7 +162,9 @@ operational + cognitive overhead, not dollars.
 
 - **Data model.** Entities + typed relations: `(claude, prefers, minimal-diffs)`,
   `(fleet-harness, uses, tmux)`. The MCP reference "memory" server is exactly
-  this — a JSON knowledge graph of entities, relations, observations.
+  this — a JSON knowledge graph of entities (typed, named), directed active-voice
+  relations, and atomic observations (§8). Zep/Graphiti is the sophisticated end:
+  a bi-temporal graph with automatic fact invalidation (§8).
 - **Capture.** Extract entities/relations from a fact and upsert nodes/edges.
 - **Recall.** Graph traversal from query-matched nodes; return neighborhoods.
 - **Integration.** Via MCP, or a local JSON graph + query script.
@@ -178,7 +180,10 @@ operational + cognitive overhead, not dollars.
 - **Cost.** High: extraction pipeline + graph store + traversal queries.
 - **Verdict.** Solves a connectivity problem I don't have. `[[wikilinks]]` in
   markdown already give me 90% of the realistic graph value (jump to related
-  memory) at 5% of the cost. Skip the triple store; keep wikilinks.
+  memory) at 5% of the cost. Skip the triple store; keep wikilinks. (Zep's
+  bi-temporal invalidation is genuinely elegant, but it answers "when was this
+  true in the world" — a question personal dev-memory almost never asks; one
+  `updated` axis suffices. See §8.)
 
 ### (e) MCP memory server
 
@@ -201,9 +206,12 @@ operational + cognitive overhead, not dollars.
   with concurrency to manage; per-session servers fragment state. (4) Storage is
   behind the server's abstraction — back to a blob I can't grep.
 - **Cost.** Moderate setup, ongoing operational (process lifecycle, versioning).
-- **Verdict.** The interface is nice; the *operational model* fights mine. I'd
-  consider MCP later as a thin **read API over the derived index** (stateless,
-  spawned on demand), never as the storage owner. Not now.
+- **Verdict.** The interface is nice; the *operational model* fights mine. This
+  is also the core objection to MemGPT/Letta-style tool-driven paging (§8):
+  making recall something the model must *choose* to invoke loses to passive
+  hook-injection for unprompted recall. I'd consider MCP later as a thin **read
+  API over the derived index** (stateless, spawned on demand), never as the
+  storage owner. Not now.
 
 ### (f) Hybrid — markdown source-of-truth + derived index
 
@@ -287,16 +295,26 @@ own memories and the cheap ranker comes first."
   `status: superseded` (kept for audit, excluded from recall). Last-writer-wins
   by `updated`, but *recorded*, not silent.
 
+This is mem0's ADD/UPDATE/DELETE/NOOP resolution and Zep's non-destructive
+invalidation (§8), minus the per-write LLM call: FTS near-match stands in for
+their semantic comparison. The known weak spot is paraphrased duplicates that
+share no keywords — mem0 needs an LLM and *still* misses some — so the review
+gate (§3.3) is the backstop, not optional.
+
 ### 3.5 Decay / expiry / consolidation
 - **Decay:** rank by recency + use_count so stale memories sink rather than
-  vanish. Track `last_used` in the index (incremented when injected/used).
+  vanish. Track `last_used` in the index (incremented when injected/used). This
+  is two of Generative Agents' three retrieval axes (recency + relevance-via-FTS,
+  §8); I drop their third axis, an **LLM-rated importance score per memory**, as
+  not worth a write-time model call at my scale — `type` is a coarse stand-in.
 - **Expiry:** `expires:` on project facts; a periodic job flips expired →
   `archived`.
-- **Consolidation** (the Generative-Agents "reflection" idea, worth stealing):
+- **Consolidation** — directly the Generative Agents **reflection** loop (§8):
   periodically, a *batched* pass finds clusters of related memories (many facts
   sharing a topic/links) and proposes a single summarizing memory that
-  supersedes them. Run it **offline, on demand, with a review gate** — never
-  inline, never auto-applied. This is what keeps count from growing unbounded.
+  supersedes them — the synthesized memory is written back and is itself
+  recallable. Run it **offline, on demand, with a review gate** — never inline,
+  never auto-applied. This is what keeps count from growing unbounded.
 
 ### 3.6 Linking model
 `[[wikilinks]]` vs explicit typed edges. **Keep wikilinks.** They're
@@ -508,13 +526,93 @@ real memory data destructively, and every step keeps the files as truth.
 6. **Embedding fallback trigger:** what concrete scale/precision metric flips the
    "add a semantic re-ranker" decision? Define it before, not after, the pain.
 
-### Where I'm uncertain (no web access this session — reasoning from known designs)
-- The MCP reference memory server's exact current schema/capabilities may have
-  evolved; I've characterized it as the JSON knowledge-graph design, which was
-  its established shape — verify before borrowing specifics.
-- mem0 / Zep / Letta(MemGPT) specifics (e.g. Zep's temporal graph, mem0's
-  managed dedup) are characterized from their published designs, not re-checked
-  here. The *ideas* I borrow — reflection/consolidation (Generative Agents),
-  tiered recall (MemGPT), dedup-on-write (mem0) — are stable regardless of
-  current API details. Treat any cited mechanism as "steal the idea, verify the
-  implementation."
+---
+
+## 8. Prior art (verified June 2026) — what to steal, what's overkill
+
+Each system below was checked against its source this session, not recalled from
+memory. The pattern: **every mature system converged on the same lifecycle moves
+(dedup-on-write, non-destructive supersession, periodic consolidation, scored
+recall) — and got there by spending an LLM call per write.** My design steals the
+moves and skips the per-write LLM cost by leaning on FTS + explicit `supersedes`.
+
+### Generative Agents (Park et al., 2023) — *the retrieval and reflection model*
+A **memory stream** of natural-language observations, retrieved by a score that
+sums three axes, each normalized, equally weighted (α=1): **recency**
+(exponential decay), **importance** (an LLM-rated 1–10 salience score stored at
+write time), and **relevance** (cosine similarity of embeddings to the query).
+**Reflection** runs periodically: the agent synthesizes recent memories into
+higher-level meta-observations and writes them *back* into the stream, where they
+can be retrieved and even feed further reflections.
+- **Steal:** the three-axis scored recall and the reflection→consolidation loop.
+- **Adapt:** I replace **relevance=embeddings** with **relevance=FTS/BM25** (my
+  facts are keyword-dense; see §3c) and **importance=LLM-rating** with the cheaper
+  proxies **type + use_count** — explicitly trading a bit of ranking nuance to
+  avoid an LLM call on every write. That's a known downgrade, taken on purpose.
+- **Overkill:** per-memory LLM importance scoring at my scale.
+([paper](https://ar5iv.labs.arxiv.org/html/2304.03442))
+
+### MemGPT / Letta (2023) — *the tiered-context model*
+An **OS virtual-memory metaphor**: **main context** (in the prompt: system
+instructions + a FIFO of recent history + a writable scratchpad) vs **external
+context** (out of prompt: *recall storage* for conversation, *archival storage*
+for long-term facts), with the agent **paging** between them via explicit tools
+(`archival_memory_insert`, `conversation_search`, `memory_replace`).
+- **Steal:** the tiered split — it's exactly my "always-load a small typed core +
+  retrieve the rest on demand" (§3.2). The core is main context; the index is
+  archival storage; the recall hook is the pager.
+- **Overkill / reject:** making paging **model-driven via tools**. MemGPT has the
+  agent decide what to page in; my hook does it **passively** at session start.
+  For unprompted recall, passive injection beats tool-calls the model must
+  remember to make — the same reason I reject the MCP server as primary (§3e).
+([paper](https://arxiv.org/pdf/2310.08560))
+
+### mem0 (2024) — *the dedup/conflict pipeline*
+A two-phase **extract → update** pipeline. Extraction pulls discrete facts; the
+update phase compares each against semantically-similar existing memories and
+emits one of **ADD / UPDATE / DELETE / NOOP** — an LLM decides. The graph variant
+(mem0g) marks conflicting relations *invalid* rather than deleting them.
+- **Steal:** ADD/UPDATE/DELETE/NOOP is precisely my dedup-on-write + `supersedes`
+  (§3.4) — validation that the move is right.
+- **Cautionary data point:** mem0's own tracker has an open issue that the
+  ADD-path doesn't reliably catch semantically-similar duplicates
+  ([issue #4896](https://github.com/mem0ai/mem0/issues/4896)) — i.e. *even with an
+  LLM in the loop, semantic dedup is hard*. My FTS-based near-match check will be
+  weaker on paraphrases, so the **review gate stays non-negotiable**.
+([paper](https://arxiv.org/html/2504.19413v1))
+
+### Zep / Graphiti (2025) — *the temporal model, mostly aspirational for me*
+A **bi-temporal knowledge graph**: every edge carries both when a fact was *true*
+(`t_valid`/`t_invalid`) and when the system *learned/invalidated* it
+(`t_created`/`t_expired`), enabling automatic fact invalidation with full audit
+and episode-level provenance. Reports beating MemGPT on the DMR benchmark
+(94.8% vs 93.4%).
+- **Steal (lightly):** non-destructive invalidation = my `status: superseded`
+  (keep the old, exclude from recall). Zep formalizes what I do with one flag.
+- **Overkill:** the **full bi-temporal graph**. I need *one* time axis
+  (`updated`/"when I learned it"); reasoning about when a fact *was* true in the
+  world is a problem personal dev-memory basically never has. The graph
+  substrate's extraction cost is the §3d objection.
+([paper](https://arxiv.org/abs/2501.13956))
+
+### MCP reference memory server — *the interface, not the store*
+Confirmed this session: a local-JSON **knowledge graph** of **entities** (named,
+typed, with a list of observations), **relations** (directed, active-voice), and
+**observations** (atomic facts attached to an entity). Capture/recall happen via
+model-called tools.
+- **Steal:** the atomic-observation discipline (one fact per unit) — which my
+  one-fact-per-file convention already follows.
+- **Reject as primary:** it's a model-initiated, graph-shaped store behind a tool
+  interface — three things §2d and §3e argue against. Fine *later* as a thin
+  stateless read API over my index; not the owner of state.
+([source](https://github.com/modelcontextprotocol/servers/tree/main/src/memory))
+
+### Net
+The convergent lessons — scored recall, dedup-on-write, supersede-don't-delete,
+periodic consolidation — are real and worth adopting. The convergent *mechanism*
+(an LLM call per memory write, plus embeddings) is what I'm deliberately not
+buying at personal scale: FTS + `supersedes` + a review-gated offline
+consolidation pass get most of the value at a fraction of the cost and keep
+everything plain-text. The one place I'm knowingly weaker than the SOTA is
+**semantic dedup of paraphrased facts** — mitigated by the review gate, and the
+designated upgrade path (§3c) if it bites.
