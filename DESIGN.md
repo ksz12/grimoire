@@ -1,0 +1,520 @@
+# Structured memory architectures for Claude — design & recommendation
+
+Status: brainstorm / decision doc. No code, no prototype. Grounded in the
+file-based memory system and tmux "fleet" harness already running on this
+machine.
+
+---
+
+## 0. TL;DR
+
+Keep plain-text markdown files as the **source of truth**. Add a **derived,
+disposable index** (SQLite FTS + lightweight metadata) that hook scripts rebuild
+from the files, and use **typed + keyword retrieval** instead of whole-file
+loading. Layer three scopes (global / project / fleet) as **separate
+directories** with deterministic precedence, and let fleet sessions contribute
+via an **append-only inbox** that a single consolidator folds into shared memory
+— exactly the mailbox/taskboard pattern already in `~/.claude/fleet`.
+
+Do **not** adopt a vector DB, a knowledge-graph triple store, or a long-running
+MCP memory server as the primary substrate. They solve problems I don't have yet
+at a scale I haven't reached, and each one trades away the local-first,
+git-diffable, grep-able properties that make the current system trustworthy.
+
+The rest of this doc justifies that pick and says when I'd revisit it.
+
+---
+
+## 1. Problem framing
+
+### 1.1 What "structured memory" means here
+
+Durable facts that should survive across sessions and influence future work
+*without me re-typing them*. Not conversation transcripts (those already exist as
+`.jsonl`), not code (that's in repos). Memory is the **distilled, reusable**
+layer: preferences, project constraints, hard-won corrections, pointers.
+
+### 1.2 Jobs to be done
+
+| Job | Question it answers | Today's mechanism |
+|-----|---------------------|-------------------|
+| **Capture** | "This is worth keeping" → write it | Model-initiated; writes one `.md` file + an index line |
+| **Consolidate** | Merge/dedup/summarize related facts | None. Manual. |
+| **Recall** | Surface the right memories into context now | Whole `MEMORY.md` index loaded every session; hooks inject some bodies |
+| **Forget** | Drop stale/wrong/superseded facts | None. Manual delete. |
+
+A memory system is only as good as its *weakest* job. Today capture and recall
+are decent at tiny scale; consolidate and forget are entirely absent. That's the
+real gap, and it's not a substrate problem — it's a process problem.
+
+### 1.3 Current system, precisely
+
+- Files: `~/.claude/projects/-Users-kevinzhu/memory/<slug>.md`, one fact each.
+- Frontmatter: `name`, `description` (the *only* field used for recall
+  relevance), `metadata.type ∈ {user, feedback, project, reference}`, plus
+  `node_type` and `originSessionId`.
+- `MEMORY.md`: hand-or-model-maintained index, **one line per memory**, loaded
+  in full every session.
+- Links: `[[name]]` wikilinks between memories.
+- Injection: hooks drop recalled bodies into `<system-reminder>` blocks.
+
+### 1.4 Concrete failure modes (the baseline to beat)
+
+1. **Unbounded index.** `MEMORY.md` is loaded in full every session. At 30
+   memories it's fine; at 500 it's a multi-KB tax on every single session, most
+   of it irrelevant to the task at hand. Linear context cost, no ranking.
+2. **Recall is whole-file load, not retrieval.** There's no scoring. Either a
+   memory's line is in the always-loaded index, or it isn't surfaced at all. The
+   `description` field is the sole relevance signal, and it's matched by the
+   model eyeballing the index — not by any query.
+3. **No dedup.** Two sessions that learn the same fact write two files. Nothing
+   detects the overlap.
+4. **No conflict resolution.** If a new feedback contradicts an old one, both
+   persist. The model sees both and guesses. Recency isn't even tracked
+   reliably.
+5. **No decay / expiry.** A project constraint from a finished project lingers
+   forever with the same weight as a live one.
+6. **No consolidation.** Ten narrow facts about one topic never collapse into
+   one good summary. Memory count only grows.
+7. **No cross-project or fleet sharing.** Memory lives under one project id.
+   Other projects and parallel fleet sessions can't see or safely contribute.
+8. **Relevance judged only by `description`.** A memory whose body is highly
+   relevant but whose description is generic will never be recalled.
+
+Note that **(1)–(2) are scale problems, (3)–(6) are lifecycle problems, (7) is
+an architecture problem.** Most candidate substrates below only address (1)–(2)
+and quietly ignore the lifecycle, which is where the actual pain will be.
+
+---
+
+## 2. Candidate architectures
+
+Each analyzed with the same structure: data model · capture path · recall path ·
+Claude Code integration point · pros · cons · cost. "Cost" = implementation +
+operational + cognitive overhead, not dollars.
+
+### (a) Flat markdown + index — *the baseline*
+
+- **Data model.** One fact per `.md` file, YAML frontmatter, `MEMORY.md` index,
+  `[[wikilink]]` edges.
+- **Capture.** Model writes a file + appends an index line.
+- **Recall.** Whole index loaded each session; hooks inject selected bodies.
+- **Integration.** SessionStart/UserPromptSubmit hooks; index pasted into
+  context.
+- **Pros.** Maximally local-first, git-diffable, grep-able, zero dependencies,
+  trivially inspectable, survives any tooling change. Author and reader (me and
+  Claude) use the exact same representation — no impedance mismatch.
+- **Cons.** All the failure modes in §1.4. Recall doesn't scale; lifecycle is
+  manual.
+- **Cost.** Already built. Marginal cost zero.
+- **Verdict.** Right *substrate*, wrong *retrieval and lifecycle*. Keep the
+  files; fix what's around them. This is the foundation the recommendation
+  builds on, not something to replace.
+
+### (b) Structured DB (SQLite)
+
+- **Data model.** A `memories` table (id, slug, type, scope, body, created,
+  updated, last_used, use_count, status), plus `links` and an FTS5 virtual table
+  for full-text search over bodies + descriptions.
+- **Capture.** Insert/update a row. Optionally still write a `.md` mirror.
+- **Recall.** Query: `WHERE scope IN (...) AND status='active'` ranked by FTS
+  match + recency + use_count. Return top-K. *This is real retrieval.*
+- **Integration.** A `memory-recall` hook script runs a SQL query against the
+  task text and injects top-K; a `memory-write` path on capture.
+- **Pros.** Proper ranking (BM25 via FTS5), typed filters, dedup queries,
+  cheap decay (`last_used` ordering), conflict detection (same-slug updates),
+  all with **zero network and one ubiquitous binary** (`sqlite3`). Scales to
+  thousands of rows trivially. Still local-first.
+- **Cons.** The DB is a binary blob — *not* git-diffable, not human-grep-able,
+  not directly editable by me or Claude. Loses the "author and reader share one
+  representation" property. Schema migrations become a thing.
+- **Cost.** Moderate: schema + a handful of query scripts. `sqlite3` is already
+  on macOS.
+- **Verdict.** The single best *retrieval engine* available locally. The fatal
+  flaw is using it as **source of truth** — that breaks the plain-text ethos.
+  But as a *derived index* it's ideal (see hybrid).
+
+### (c) Vector / embedding semantic store
+
+- **Data model.** Each memory → embedding vector + metadata, in a local store
+  (sqlite-vec / a flat `.npy` + ids / LanceDB).
+- **Capture.** On write, embed the body, upsert the vector.
+- **Recall.** Embed the task/query, ANN search for nearest memories, inject
+  top-K by cosine similarity.
+- **Integration.** Recall hook calls an embedding model. **This is the catch:**
+  embeddings need a model. Either a cloud API call on every recall (network
+  dependency, latency, cost, privacy) or a local embedding model (a real
+  dependency — Python + a model download — that contradicts "files, jq, bash").
+- **Pros.** Best-in-class semantic recall: finds relevant memories even when
+  wording differs from the query. Directly fixes failure (2)/(8).
+- **Cons.** Heaviest dependency of any option for the *recall* gain. Embeddings
+  are opaque (no diff, no debug-by-reading). Re-embedding on model change.
+  Approximate — can miss exact-token matches that FTS nails (slugs, flags, file
+  paths, which are *exactly* what dev memory is full of). For a few hundred
+  short, keyword-dense memories, semantic search is often *worse* than BM25.
+- **Cost.** High: embedding infra + vector store + keeping them in sync.
+- **Verdict.** Overkill at my scale, and a poor fit for keyword-dense dev facts.
+  Worth it only once memory is large (1000s) and queries are genuinely fuzzy/
+  natural-language. Defer; revisit as an *optional second ranker* behind FTS, not
+  a replacement.
+
+### (d) Knowledge graph / triple store
+
+- **Data model.** Entities + typed relations: `(claude, prefers, minimal-diffs)`,
+  `(fleet-harness, uses, tmux)`. The MCP reference "memory" server is exactly
+  this — a JSON knowledge graph of entities, relations, observations.
+- **Capture.** Extract entities/relations from a fact and upsert nodes/edges.
+- **Recall.** Graph traversal from query-matched nodes; return neighborhoods.
+- **Integration.** Via MCP, or a local JSON graph + query script.
+- **Pros.** Expressive for *multi-hop* relationships and aggregation across many
+  facts ("everything related to the fleet harness"). The `[[wikilinks]]` I
+  already use are a degenerate graph, so there's conceptual continuity.
+- **Cons.** **Extraction is the hard, lossy part** — turning prose facts into
+  clean triples reliably is an unsolved-in-practice problem; it either needs an
+  LLM pass (cost, errors) or rigid schemas (friction). Graphs are great for
+  querying relationships I rarely have: my memories are mostly *independent
+  preferences and constraints*, not a densely connected entity web. High
+  ceremony for low payoff at this scale.
+- **Cost.** High: extraction pipeline + graph store + traversal queries.
+- **Verdict.** Solves a connectivity problem I don't have. `[[wikilinks]]` in
+  markdown already give me 90% of the realistic graph value (jump to related
+  memory) at 5% of the cost. Skip the triple store; keep wikilinks.
+
+### (e) MCP memory server
+
+- **Data model.** Whatever the server defines (the reference one is a knowledge
+  graph; others wrap SQLite or a vector store).
+- **Capture.** Claude calls MCP tools (`create_entities`, `add_observations`,
+  …).
+- **Recall.** Claude calls a search/read tool — **model-initiated, not
+  automatic.**
+- **Integration.** MCP server registered in config; tools exposed to the model.
+- **Pros.** Clean tool interface; portable across MCP clients; offloads storage
+  logic to a maintained component; capture/recall become explicit tool calls the
+  model reasons about.
+- **Cons.** (1) **Recall stops being automatic** — it depends on the model
+  *choosing* to call the tool, which it won't reliably do at the right moment;
+  the current hook-injection is actually *better* for passive recall. (2) A
+  **long-running server process** to supervise — contradicts the
+  scripts-and-files ethos and adds a failure mode (server down = no memory). (3)
+  In a fleet of many tmux sessions, a single server is a shared mutable service
+  with concurrency to manage; per-session servers fragment state. (4) Storage is
+  behind the server's abstraction — back to a blob I can't grep.
+- **Cost.** Moderate setup, ongoing operational (process lifecycle, versioning).
+- **Verdict.** The interface is nice; the *operational model* fights mine. I'd
+  consider MCP later as a thin **read API over the derived index** (stateless,
+  spawned on demand), never as the storage owner. Not now.
+
+### (f) Hybrid — markdown source-of-truth + derived index
+
+- **Data model.** Markdown files stay canonical (as today). A **build step**
+  derives a query layer: SQLite FTS5 over bodies/descriptions + a metadata table
+  (type, scope, mtime, use_count, status). The DB is *disposable* — `rm` it and
+  rebuild from files anytime. Optionally a vector column later.
+- **Capture.** Unchanged for the human/model: write a `.md` file. A
+  PostToolUse/Stop hook (or a `make`-style rebuild) updates the index
+  incrementally.
+- **Recall.** A recall hook queries the index with the current task text, ranks
+  (FTS + recency + use_count + scope precedence), and injects top-K **bodies**
+  (not just index lines). `MEMORY.md` becomes a *small curated* always-on set,
+  not the whole catalog.
+- **Integration.** All via hook scripts already in the fleet's wheelhouse;
+  no server, no network.
+- **Pros.** Keeps every plain-text virtue (diff, grep, edit, git, portability)
+  **and** gets real retrieval + lifecycle queries. The index is throwaway, so it
+  can never be the thing that corrupts or that I can't reconstruct. Degrades
+  gracefully: if the index is missing, fall back to loading `MEMORY.md`.
+- **Cons.** Two representations to keep in sync (mitigated: one is derived and
+  rebuildable). More moving parts than (a). Need to decide rebuild cadence.
+- **Cost.** Moderate, and *incremental* — can ship the FTS index first, add
+  decay/consolidation later, add vectors only if ever needed.
+- **Verdict.** **This is the recommendation.** It's the only option that fixes
+  retrieval and lifecycle without surrendering the properties that make the
+  current system trustworthy.
+
+---
+
+## 3. Cross-cutting dimensions (independent of substrate)
+
+These are the decisions that actually determine quality. They're orthogonal to
+which store you pick — and most of them the current system simply hasn't made.
+
+### 3.1 Schema / typing
+Keep the existing `type ∈ {user, feedback, project, reference}` — it's good and
+maps to retrieval policy (user/feedback = nearly always relevant; project =
+scope-gated; reference = recall-on-demand). **Add** lifecycle fields that exist
+*in the frontmatter* (so they stay plain-text and git-diffable) and are merely
+mirrored into the index: `status ∈ {active, superseded, archived}`,
+`supersedes: <slug>`, `expires:` (optional, for project facts), and let
+`updated` come from git/mtime. Don't over-schema; every required field is write
+friction.
+
+### 3.2 Retrieval strategy
+A spectrum from cheap to smart:
+- **Full-load** (today): simple, but O(n) context cost, no ranking. Fine *only*
+  for a tiny always-relevant core.
+- **Typed-filter**: load all `user`/`feedback`, gate `project` by current
+  scope. Cheap, deterministic, big win over full-load.
+- **Keyword/FTS rank**: BM25 over the task text. Excellent for dev facts (slugs,
+  paths, flags). The workhorse.
+- **Semantic**: embeddings. Reserve for fuzzy NL queries at large scale.
+- **Graph traversal**: expand from a hit to its `[[linked]]` neighbors. Cheap
+  and useful as a *second hop* after a keyword hit.
+
+**Recommended policy:** always-load the small typed core (user/feedback);
+FTS-rank everything else against the task and inject top-K; expand wikilinks one
+hop. Semantic is an optional later re-ranker. This is "RAG, but the corpus is my
+own memories and the cheap ranker comes first."
+
+### 3.3 Capture trigger
+- **Model-initiated** (today): the model decides a fact is worth saving. High
+  precision, but misses things and adds in-turn friction.
+- **Hook-extracted**: a Stop-hook post-processes the transcript and proposes
+  memories. Higher recall, but noisy and needs a *review gate* or it fills
+  memory with junk.
+- **Recommended:** keep model-initiated as the default (precision matters more
+  than recall for a personal system), and add an *optional* hook that **drafts**
+  candidate memories into a `pending/` inbox for me to approve — never
+  auto-commits. Capture friction is the main reason good systems stay empty;
+  lowering it without lowering quality is the goal.
+
+### 3.4 Dedup & conflict resolution
+- **Dedup at write:** before creating a memory, query the index for near-matches
+  (FTS on the candidate body); if a strong hit exists, *update* it instead of
+  adding. This is the single highest-leverage lifecycle fix.
+- **Conflict:** model `supersedes:` explicitly. When a new fact contradicts an
+  old one, the writer sets `supersedes: old-slug`, the old flips to
+  `status: superseded` (kept for audit, excluded from recall). Last-writer-wins
+  by `updated`, but *recorded*, not silent.
+
+### 3.5 Decay / expiry / consolidation
+- **Decay:** rank by recency + use_count so stale memories sink rather than
+  vanish. Track `last_used` in the index (incremented when injected/used).
+- **Expiry:** `expires:` on project facts; a periodic job flips expired →
+  `archived`.
+- **Consolidation** (the Generative-Agents "reflection" idea, worth stealing):
+  periodically, a *batched* pass finds clusters of related memories (many facts
+  sharing a topic/links) and proposes a single summarizing memory that
+  supersedes them. Run it **offline, on demand, with a review gate** — never
+  inline, never auto-applied. This is what keeps count from growing unbounded.
+
+### 3.6 Linking model
+`[[wikilinks]]` vs explicit typed edges. **Keep wikilinks.** They're
+human-writable, diff-friendly, and the index can parse them into a derived edge
+table for one-hop expansion. Typed edges (a real graph) cost extraction effort I
+showed (§2d) doesn't pay off here. Wikilinks are the 80/20.
+
+---
+
+## 4. Scoping model (global / project / fleet)
+
+Three scopes must coexist. Design them as **separate directories with one
+precedence rule**, mirroring how the fleet harness already separates per-session
+JSON from shared `tasks/` and `index.json`.
+
+### 4.1 Namespaces (directories)
+
+```
+~/.claude/memory/
+  global/        scope=global   — user + feedback, apply everywhere
+  projects/<id>/ scope=project  — constraints/goals for one repo
+  fleet/
+    shared/      scope=fleet    — consolidated, readable by all sessions
+    inbox/       append-only    — per-session contributions, pre-consolidation
+```
+
+(Today's `projects/-Users-kevinzhu/memory/` becomes `global/` — it's really
+user-global, not project-scoped. That rename *is* the migration's first step.)
+
+### 4.2 Precedence / override
+On conflict, **more specific wins for application, but all are visible**:
+`project > fleet > global`. A project-scoped feedback overrides a global one for
+that repo; the global one still applies everywhere else. Precedence is resolved
+at **recall time** by the ranking layer (specific scope gets a rank boost and,
+on a true slug/topic conflict, shadows the broader one), and is *logged in the
+injected block* so the model can see what was overridden and why. Never delete
+across scopes to resolve a conflict.
+
+### 4.3 Shared vs private
+- **Global**: private to me, all sessions read it. Rarely written mid-task.
+- **Project**: tied to a repo, read by any session in that repo.
+- **Fleet/shared**: the cross-session common ground (e.g. "we decided X about
+  the harness"). Read by all; **written only by the consolidator** (below).
+- **Fleet/inbox**: write-heavy, append-only, per-session.
+
+### 4.4 Concurrent contribution without clobbering (the crux)
+This is the multi-agent problem, and the fleet already has the answer: the
+**mailbox/taskboard pattern**. Apply it directly:
+
+- A background session never edits `fleet/shared/` directly. It **appends** a
+  candidate memory as its own uniquely-named file in `fleet/inbox/`
+  (`<session-name>-<seq>.md`) — append-only, per-author filename, so two
+  sessions *cannot* collide. Same discipline as `fleet-send` writing to a
+  mailbox and the per-session `sessions/<name>.json`.
+- A single **consolidator** (a periodic job, or the next `/conclude`) drains the
+  inbox: dedups against `shared/`, resolves conflicts via `supersedes`, merges,
+  and writes the result into `fleet/shared/` — the *one writer* to shared state.
+- Writes use the harness's existing safety idioms: write to `tmp.$$` then atomic
+  `mv`, and a `.lock` for the consolidator (the taskboard already uses
+  `tasks/.lock`). The fleet hook's **nested-session guard** (ignore foreign
+  session ids) is the same class of safeguard we need so a sub-agent doesn't
+  write memory as its parent.
+
+Net: many writers, append-only, single reconciler. No distributed locking on the
+shared store, no lost updates, fully inspectable.
+
+---
+
+## 5. Trade-off matrix
+
+Ratings: ●●● strong · ●● ok · ● weak. Read **down the columns** to compare.
+
+| Architecture | Recall quality | Low write friction | Local-first / git | Scale 10s→1000s | Fleet-shareable | Impl cost (●●●=cheap) | Observability |
+|---|---|---|---|---|---|---|---|
+| (a) Flat markdown + index | ● | ●●● | ●●● | ● | ● | ●●● | ●●● |
+| (b) SQLite (as truth) | ●●● | ●● | ● | ●●● | ●● | ●● | ● |
+| (c) Vector store | ●●● | ●● | ● | ●●● | ●● | ● | ● |
+| (d) Knowledge graph | ●● | ● | ●● | ●● | ●● | ● | ● |
+| (e) MCP memory server | ●● | ●● | ● | ●●● | ●● | ●● | ● |
+| **(f) Hybrid (md + derived index)** | **●●●** | **●●●** | **●●●** | **●●●** | **●●●** | **●●** | **●●●** |
+
+Why hybrid sweeps: it inherits markdown's local-first/observability/low-friction
+columns (the files are unchanged) and borrows SQLite's recall/scale columns (the
+derived index), while the index being *disposable* keeps the git/observability
+properties that pure-SQLite loses. Its only non-top mark is impl cost — it's more
+than zero — and that's the price of fixing the two things the baseline can't.
+
+---
+
+## 6. Recommendation
+
+### 6.1 The pick: **markdown source-of-truth + disposable SQLite-FTS index + hook-driven typed/keyword recall + tri-scope dirs with an inbox/consolidator**
+
+This is architecture (f), specialized to my setup.
+
+### 6.2 Structural sketch (in prose)
+
+- **Storage.** Memories stay as one-fact markdown files with the current
+  frontmatter, plus a few lifecycle fields (`status`, `supersedes`, `expires`).
+  Three scope roots under `~/.claude/memory/`: `global/`, `projects/<id>/`,
+  `fleet/{shared,inbox}/`. This is the canonical, git-tracked, grep-able truth.
+- **Derived index.** A `memory.db` (SQLite, FTS5) sits beside the files,
+  rebuildable from them at any time. It holds searchable text + metadata +
+  parsed wikilink edges + `last_used`/`use_count`. It is in `.gitignore`; it is
+  never the source of anything.
+- **Build.** A small `memory-index` script rebuilds (or incrementally updates on
+  a Stop/PostToolUse hook). If the DB is absent/stale, recall falls back to
+  loading the curated `MEMORY.md`. Nothing breaks if the index disappears.
+- **Recall.** A SessionStart/UserPromptSubmit hook: (1) always inject the small
+  typed core (global user/feedback); (2) FTS-rank the rest against the task
+  text, scope-filtered with precedence boost; (3) expand one wikilink hop;
+  (4) inject top-K *bodies* into the `<system-reminder>` block (the existing
+  channel), with a one-line note when something was scope-overridden.
+- **Capture.** Default stays model-initiated (write a file). Before writing, the
+  model/script FTS-queries for near-duplicates and updates instead of adding
+  when there's a strong hit. An optional Stop hook drafts candidates into
+  `pending/` for my approval — never auto-commit.
+- **Fleet.** Background sessions append candidates to `fleet/inbox/` under
+  per-session filenames (no collisions). A consolidator (periodic or at
+  `/conclude`) is the *single writer* to `fleet/shared/`: it dedups, resolves
+  `supersedes`, merges, and clears the inbox, using `tmp+mv` and a `.lock` like
+  the taskboard.
+- **Consolidation/decay.** An offline, review-gated job clusters related
+  memories, proposes summaries that `supersede` the originals, flips expired
+  project facts to `archived`, and lets recency/use_count sink stale items.
+
+### 6.3 Mapping to the three scopes
+Covered structurally by §4: directories = scopes, ranking layer = precedence,
+inbox+consolidator = safe concurrent contribution. The key insight is that
+**scope is a directory and a rank boost, not a new data model** — which is why
+it composes cleanly with the rest.
+
+### 6.4 Migration sketch (from today)
+1. **Rename** `projects/-Users-kevinzhu/memory/` → `memory/global/`. (It's
+   user-global, not project-scoped.) Pure `git mv`; nothing else changes yet.
+2. **Add lifecycle fields** to frontmatter as optional (`status` defaults
+   active). Backward-compatible; current recall still works.
+3. **Ship the index + recall hook** behind a fallback to `MEMORY.md`. Validate
+   that ranked injection beats whole-index load on a few real tasks.
+4. **Add dedup-on-write** (FTS near-match check). This alone fixes the worst
+   lifecycle gap.
+5. **Add `fleet/{inbox,shared}` + consolidator** reusing taskboard locking. Wire
+   one background session to contribute via inbox.
+6. **Add consolidation/decay job** last, once there's enough volume to matter.
+
+Each step is independently shippable and reversible. Nothing requires touching
+real memory data destructively, and every step keeps the files as truth.
+
+### 6.5 What I would explicitly NOT do, and why
+- **No vector DB as primary store.** My memories are short and keyword-dense
+  (slugs, paths, flags); BM25 beats embeddings here, with zero deps. Revisit
+  only at 1000s of fuzzy NL memories, and then as a *second* ranker.
+- **No knowledge-graph triple store.** Extraction is lossy and high-ceremony;
+  `[[wikilinks]]` already capture the realistic relationship value.
+- **No long-running MCP memory server as storage owner.** It makes recall
+  model-initiated (worse than passive injection), adds a process to babysit, and
+  hides storage behind an abstraction I can't grep. A stateless MCP *read* API
+  over the index is a maybe-later, not a now.
+- **No SQLite as source of truth.** A blob I can't diff or hand-edit forfeits the
+  trust the plain-text system earns. SQLite earns its keep only as the
+  *disposable* index.
+- **No auto-committed hook-extracted memories.** Precision matters more than
+  recall for a personal store; auto-capture without a review gate fills memory
+  with noise and erodes trust in every recall.
+
+---
+
+## 7. Open questions, risks, assumptions
+
+### Assumptions
+- Memory stays personal-scale and keyword-dense (10s→low 100s near-term, maybe
+  1000s eventually). If it became huge and natural-language, the vector calculus
+  changes.
+- Hooks can run a recall script and inject its stdout into context at
+  session/prompt time (the current system already does exactly this).
+- `sqlite3` is acceptable as a "simple tool" (it ships with macOS, is a single
+  binary, no server). If even that's too much, the FTS layer can degrade to a
+  `jq`/`grep` ranked scan — slower, same shape.
+- I'm willing to maintain a review gate for capture/consolidation. If not, the
+  system should stay model-initiated only and skip auto-drafting.
+
+### Risks
+- **Index/file drift.** Mitigated by making the index derived + rebuildable and
+  falling back to `MEMORY.md`. Needs a cheap staleness check.
+- **Consolidation eats nuance.** Summarizing many memories into one can lose
+  edge cases. Mitigation: keep superseded originals (`status`, not delete) so
+  consolidation is reversible/auditable.
+- **Recall still depends on a relevance judgment.** FTS helps, but a memory with
+  poor body wording can still be missed. Decay/use_count partially self-corrects
+  (used memories rank up).
+- **Fleet consolidator is a single point of contention.** It's intentionally the
+  only shared-state writer; if it never runs, the inbox grows. Mitigation: run
+  it at `/conclude` (already a teardown checkpoint) and on a timer.
+- **Scope precedence surprises.** Silent overrides erode trust; mitigated by
+  *logging* overrides in the injected block rather than hiding them.
+
+### Open questions
+1. **Rebuild cadence:** incremental-on-hook vs lazy-on-recall vs periodic? Start
+   lazy + cached; measure.
+2. **`use_count` semantics:** count "injected" or "demonstrably used"? The
+   latter is better signal but harder to detect. Probably approximate with
+   injected-and-session-succeeded.
+3. **How big should the always-loaded typed core be?** There's a context-budget
+   knob (full-load core vs ranked top-K) that needs a real number.
+4. **Cross-project leakage:** when is a project fact actually global? Needs a
+   promotion path (project → global) and a heuristic for proposing it.
+5. **Does fleet-shared memory want versioning/provenance** (which session
+   contributed what) beyond the inbox filename? Maybe a `contributed_by` field.
+6. **Embedding fallback trigger:** what concrete scale/precision metric flips the
+   "add a semantic re-ranker" decision? Define it before, not after, the pain.
+
+### Where I'm uncertain (no web access this session — reasoning from known designs)
+- The MCP reference memory server's exact current schema/capabilities may have
+  evolved; I've characterized it as the JSON knowledge-graph design, which was
+  its established shape — verify before borrowing specifics.
+- mem0 / Zep / Letta(MemGPT) specifics (e.g. Zep's temporal graph, mem0's
+  managed dedup) are characterized from their published designs, not re-checked
+  here. The *ideas* I borrow — reflection/consolidation (Generative Agents),
+  tiered recall (MemGPT), dedup-on-write (mem0) — are stable regardless of
+  current API details. Treat any cited mechanism as "steal the idea, verify the
+  implementation."

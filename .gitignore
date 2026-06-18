@@ -1,0 +1,3 @@
+# derived, disposable memory index — never source of truth
+memory.db
+*.db
