@@ -14,7 +14,13 @@ from the files, and use **typed + keyword retrieval** instead of whole-file
 loading. Layer three scopes (global / project / fleet) as **separate
 directories** with deterministic precedence, and let fleet sessions contribute
 via an **append-only inbox** that a single consolidator folds into shared memory
-— exactly the mailbox/taskboard pattern already in `~/.claude/fleet`.
+— exactly the mailbox/taskboard pattern already in `~/.claude/fleet`. Keep the
+index honestly disposable by sourcing **recency from git/mtime** and flushing
+`use_count` back to frontmatter — no durable state lives only in the DB. To make
+it *learn* and not just *store*, close an **effectiveness loop**: log which
+memories were injected, and let an offline, review-gated job detect
+contradictions, consolidate semantically-related facts, and evolve bare
+directives into why-backed context.
 
 Do **not** adopt a vector DB, a knowledge-graph triple store, or a long-running
 MCP memory server as the primary substrate. They solve problems I don't have yet
@@ -280,11 +286,21 @@ own memories and the cheap ranker comes first."
 - **Hook-extracted**: a Stop-hook post-processes the transcript and proposes
   memories. Higher recall, but noisy and needs a *review gate* or it fills
   memory with junk.
-- **Recommended:** keep model-initiated as the default (precision matters more
-  than recall for a personal system), and add an *optional* hook that **drafts**
-  candidate memories into a `pending/` inbox for me to approve — never
-  auto-commits. Capture friction is the main reason good systems stay empty;
-  lowering it without lowering quality is the goal.
+- **Recommended — two tracks, gated by provenance:**
+  - **Explicit directives auto-commit.** When I *say* "remember X" / "always do
+    Y here", that's a high-precision signal — write it straight to the right
+    scope, no review queue. It still runs **dedup-on-write** (§3.4) so "remember
+    X" updates an existing memory rather than duplicating it.
+  - **Implicit learnings go to the inbox.** A Stop/`/conclude` hook that *infers*
+    a memory from the transcript (what went wrong, an unstated preference) is
+    lower-precision — it drafts into `pending/`/`inbox/` for review, never
+    auto-commits.
+
+  This is the fix for **review-gate fatigue**: gating *everything* means I
+  eventually stop approving and the system goes stale. Gate only the inferred
+  track; let my explicit directives through. Capture friction is the main reason
+  good systems stay empty — lowering it for the high-precision path without
+  lowering quality is the goal.
 
 ### 3.4 Dedup & conflict resolution
 - **Dedup at write:** before creating a memory, query the index for near-matches
@@ -302,25 +318,82 @@ share no keywords — mem0 needs an LLM and *still* misses some — so the revie
 gate (§3.3) is the backstop, not optional.
 
 ### 3.5 Decay / expiry / consolidation
-- **Decay:** rank by recency + use_count so stale memories sink rather than
-  vanish. Track `last_used` in the index (incremented when injected/used). This
-  is two of Generative Agents' three retrieval axes (recency + relevance-via-FTS,
-  §8); I drop their third axis, an **LLM-rated importance score per memory**, as
-  not worth a write-time model call at my scale — `type` is a coarse stand-in.
+- **Decay:** rank by recency + use_count. **Two of these come from durable
+  state, not the disposable index** (see the contradiction note below):
+  - *recency* is derived from **git history / file mtime** — already persistent,
+    zero extra writes, survives any index rebuild.
+  - *use_count* is a soft signal counted live in the index and **flushed back to
+    frontmatter in coarse buckets by the consolidator** (e.g. rounded, weekly),
+    not on every injection — so a rebuild loses at most a few days of counts, and
+    git churn stays low.
+  This is two of Generative Agents' three retrieval axes (recency +
+  relevance-via-FTS, §8); I drop their third, an **LLM-rated importance score per
+  memory**, as not worth a write-time model call at my scale — `type` is a coarse
+  stand-in.
 - **Expiry:** `expires:` on project facts; a periodic job flips expired →
   `archived`.
-- **Consolidation** — directly the Generative Agents **reflection** loop (§8):
-  periodically, a *batched* pass finds clusters of related memories (many facts
-  sharing a topic/links) and proposes a single summarizing memory that
-  supersedes them — the synthesized memory is written back and is itself
-  recallable. Run it **offline, on demand, with a review gate** — never inline,
-  never auto-applied. This is what keeps count from growing unbounded.
+- **Consolidation** — the Generative Agents **reflection** loop (§8): periodically
+  a *batched* pass finds clusters of related memories and proposes a single
+  summarizing memory that supersedes them (written back, itself recallable). Run
+  it **offline, on demand, with a review gate** — never inline, never
+  auto-applied. This is what keeps count from growing unbounded.
+  - **Clustering must be semantic here, not FTS.** FTS is the right inline ranker
+    (a miss just means a memory isn't injected — graceful), but it's the *wrong*
+    tool for offline dedup/clustering: facts learned in separate sessions months
+    apart share *concepts*, not keywords, and FTS clustering would silently leave
+    them un-merged → slow bloat. Since this job is offline, weekly, over a few
+    hundred memories, the cost objection to semantics (§2c) evaporates: do it with
+    a **single batched LLM call** ("group the overlapping ones") rather than a
+    standing local embedding model — same result, zero standing dependency, fits
+    the ethos. This is the *one* place semantic matching genuinely earns its keep.
+
+> **Disposable-index contradiction (resolved).** An earlier draft claimed both
+> "the index is disposable, rebuild from files" and "`use_count`/`last_used` live
+> in the index" — which can't both hold, since a rebuild would wipe the decay
+> metadata. Resolution above: recency comes from git/mtime (durable, free),
+> use_count is debounced-written back to frontmatter. The index stays genuinely
+> disposable; the **files remain the only source of truth.** I explicitly reject
+> a separate persistent `stats.db` — it would reintroduce the non-grep-able
+> binary the whole design exists to avoid.
 
 ### 3.6 Linking model
 `[[wikilinks]]` vs explicit typed edges. **Keep wikilinks.** They're
 human-writable, diff-friendly, and the index can parse them into a derived edge
 table for one-hop expansion. Typed edges (a real graph) cost extraction effort I
 showed (§2d) doesn't pay off here. Wikilinks are the 80/20.
+
+### 3.7 Effectiveness loop — storage vs *learning*
+
+Everything above makes the system a good *store*. It does not make it *learn*:
+nothing yet measures whether a recalled memory changed behavior. This is a scope
+expansion beyond the original capture→consolidate→recall→forget jobs — it turns
+"forget" into "evaluate → adapt" — and it's the right one given the fleet/
+self-improvement goal. Three cheap pieces close the loop:
+
+1. **Injection log.** When the recall hook injects memories, it records *which
+   slugs* it injected into `sessions/<name>.json`. This is needed for honest
+   `use_count` anyway, and it's the substrate for evaluation. Pure data, no
+   judgment — adopt unconditionally.
+2. **Contradiction detection (not generic scoring).** At `/conclude`, the
+   retrospective compares injected directives against what actually happened.
+   **Crucial scoping:** evaluate only for *contradiction* (the agent did the
+   opposite of an injected directive — rare, high-signal), **not** for "was it
+   followed?" An injected memory that was simply *not applicable* to this task is
+   the common case and carries **no** signal — auto-penalizing it would demote
+   good memories for being irrelevant once. So: detect contradictions, surface
+   them for review; never auto-demote on absence. (This is where I disagree with
+   a naive "failure count per ignored memory" — it would punish the wrong thing.)
+3. **Directive → context evolution.** Bare directives age into *why-backed
+   context*: "Never use Tailwind" → "We use vanilla CSS for zero deps
+   (`supersedes: never-use-tailwind`)." Models follow the *why* better than the
+   *what*. This isn't net-new machinery — the schema **already** mandates **Why:**
+   / **How to apply:** lines on `feedback` memories (§1.3); the consolidator's job
+   is to *enforce* that convention, upgrading terse directives into reasons during
+   the reflection pass.
+
+These run **offline and review-gated**, same as consolidation — the loop proposes
+revisions; I approve them. No automatic mutation of memory based on a noisy
+transcript judgment.
 
 ---
 
@@ -418,28 +491,37 @@ This is architecture (f), specialized to my setup.
   `fleet/{shared,inbox}/`. This is the canonical, git-tracked, grep-able truth.
 - **Derived index.** A `memory.db` (SQLite, FTS5) sits beside the files,
   rebuildable from them at any time. It holds searchable text + metadata +
-  parsed wikilink edges + `last_used`/`use_count`. It is in `.gitignore`; it is
-  never the source of anything.
+  parsed wikilink edges + a **live `use_count`** that the consolidator flushes
+  back to frontmatter in coarse buckets (§3.5). It is in `.gitignore`; it owns no
+  durable state — recency comes from git/mtime, so a rebuild loses nothing that
+  matters. Never the source of anything.
 - **Build.** A small `memory-index` script rebuilds (or incrementally updates on
   a Stop/PostToolUse hook). If the DB is absent/stale, recall falls back to
   loading the curated `MEMORY.md`. Nothing breaks if the index disappears.
-- **Recall.** A SessionStart/UserPromptSubmit hook: (1) always inject the small
-  typed core (global user/feedback); (2) FTS-rank the rest against the task
-  text, scope-filtered with precedence boost; (3) expand one wikilink hop;
-  (4) inject top-K *bodies* into the `<system-reminder>` block (the existing
-  channel), with a one-line note when something was scope-overridden.
-- **Capture.** Default stays model-initiated (write a file). Before writing, the
-  model/script FTS-queries for near-duplicates and updates instead of adding
-  when there's a strong hit. An optional Stop hook drafts candidates into
-  `pending/` for my approval — never auto-commit.
+- **Recall (split by hook).** `SessionStart` injects only the small typed core
+  (global user/feedback) — there's no task text yet. `UserPromptSubmit` does the
+  task-ranked work: FTS-rank the rest against the prompt, scope-filtered with
+  precedence boost; expand one wikilink hop; inject top-K *bodies* into the
+  `<system-reminder>` block (the existing channel), with a one-line note when
+  something was scope-overridden. The hook also **logs the injected slugs** into
+  `sessions/<name>.json` and bumps `use_count` (§3.7).
+- **Capture (two tracks, §3.3).** Explicit "remember X" directives auto-commit
+  (still dedup-on-write). Inferred learnings from a Stop/`/conclude` hook draft
+  into `inbox/` for review — never auto-commit. Dedup-on-write FTS-queries for
+  near-duplicates and updates instead of adding on a strong hit.
 - **Fleet.** Background sessions append candidates to `fleet/inbox/` under
-  per-session filenames (no collisions). A consolidator (periodic or at
+  per-session filenames (no collisions). A consolidator (scheduled, or at
   `/conclude`) is the *single writer* to `fleet/shared/`: it dedups, resolves
   `supersedes`, merges, and clears the inbox, using `tmp+mv` and a `.lock` like
   the taskboard.
-- **Consolidation/decay.** An offline, review-gated job clusters related
-  memories, proposes summaries that `supersede` the originals, flips expired
-  project facts to `archived`, and lets recency/use_count sink stale items.
+- **Consolidation / decay / effectiveness.** One offline, review-gated job
+  (its own scheduled task — **not** bolted onto `fleet-watchdog`, which owns
+  liveness on a different cadence): semantically clusters related memories via a
+  batched LLM call (§3.5), proposes summaries that `supersede` originals, evolves
+  bare directives into why-backed context (§3.7), flips expired project facts to
+  `archived`, surfaces injected-then-contradicted memories for review (§3.7), and
+  lets recency/use_count sink stale items. The `claude-dashboard` grows one
+  element: an **inbox counter** for pending memories awaiting approval.
 
 ### 6.3 Mapping to the three scopes
 Covered structurally by §4: directories = scopes, ranking layer = precedence,
@@ -456,9 +538,15 @@ it composes cleanly with the rest.
    that ranked injection beats whole-index load on a few real tasks.
 4. **Add dedup-on-write** (FTS near-match check). This alone fixes the worst
    lifecycle gap.
-5. **Add `fleet/{inbox,shared}` + consolidator** reusing taskboard locking. Wire
-   one background session to contribute via inbox.
-6. **Add consolidation/decay job** last, once there's enough volume to matter.
+5. **Add the injection log** (recall hook records injected slugs into
+   `sessions/<name>.json`). Cheap, and it's the prerequisite for both honest
+   `use_count` and the effectiveness loop.
+6. **Add `fleet/{inbox,shared}` + consolidator** reusing taskboard locking. Wire
+   one background session to contribute via inbox; add the dashboard inbox
+   counter.
+7. **Add the offline consolidation / decay / effectiveness job** last (its own
+   schedule), once there's enough volume to matter: semantic clustering,
+   directive→context evolution, contradiction surfacing.
 
 Each step is independently shippable and reversible. Nothing requires touching
 real memory data destructively, and every step keeps the files as truth.
@@ -476,9 +564,17 @@ real memory data destructively, and every step keeps the files as truth.
 - **No SQLite as source of truth.** A blob I can't diff or hand-edit forfeits the
   trust the plain-text system earns. SQLite earns its keep only as the
   *disposable* index.
-- **No auto-committed hook-extracted memories.** Precision matters more than
-  recall for a personal store; auto-capture without a review gate fills memory
-  with noise and erodes trust in every recall.
+- **No auto-committed *inferred* memories.** Precision matters more than recall
+  for a personal store; auto-capturing transcript-inferred memories without a
+  review gate fills memory with noise. (Explicit "remember X" directives *do*
+  auto-commit — they're high-precision; §3.3.)
+- **No separate persistent `stats.db` for decay metadata.** It would reintroduce
+  a non-grep-able binary as durable state — the exact thing this design avoids.
+  Recency comes from git/mtime; use_count is debounced back into frontmatter
+  (§3.5).
+- **No automatic demotion of "ignored" memories.** A memory injected but not
+  applicable to a task is the common, no-signal case; only *contradiction* is
+  evaluated, and only as a review signal, never an automatic mutation (§3.7).
 
 ---
 
