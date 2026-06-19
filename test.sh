@@ -67,6 +67,38 @@ echo "== inferred capture is gated (not auto-committed) =="
 ok "inferred goes to inbox" "[ \"\$($BIN/mem-review count)\" -ge 1 ]"
 ok "inferred is NOT in the live index" "[ -z \"\$(sqlite3 \"$MEM_DB\" \"SELECT slug FROM memories WHERE slug='hunch';\")\" ]"
 
+echo "== dedup threshold: single shared word must NOT merge =="
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name ci-notes \
+  --desc "ci pipeline notes" --triggers "ci, pipeline" --body "CI runs on push to main." >/dev/null
+gstat="$(sqlite3 "$MEM_DB" "SELECT status FROM memories WHERE slug='gcloud-deploy';")"
+ok "gcloud-deploy NOT falsely superseded by 'push' overlap" "[ \"$gstat\" = active ]"
+
+echo "== dedup-merge inherits triggers when update omits them =="
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name gcloud-deploy-v2 \
+  --desc "deploy the api service to google cloud run" \
+  --body "Deploy api service to google cloud run: gcloud run deploy api after cloudbuild." >/dev/null
+newtrig="$(sqlite3 "$MEM_DB" "SELECT triggers FROM memories WHERE slug='gcloud-deploy-v2';")"
+ok "superseding memory inherited 'push live' trigger" "printf '%s' \"\$newtrig\" | grep -q 'push live'"
+
+echo "== budget enforcement: over-budget body is refused =="
+big="$(head -c 900 /dev/zero | tr '\0' x)"
+"$BIN/mem-capture" --explicit --scope global --type reference --name toobig --desc big --body "$big" >/dev/null 2>&1
+ok "over-budget capture rejected (exit 3)" "[ \$? -eq 3 ]"
+ok "over-budget memory not written" "[ -z \"\$(sqlite3 \"$MEM_DB\" \"SELECT slug FROM memories WHERE slug='toobig';\")\" ]"
+
+echo "== mem-lint flags generic + short triggers =="
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name bad-trig \
+  --desc "bad triggers" --triggers "run, ci" --body "x" >/dev/null
+lintout="$("$BIN/mem-lint" 2>&1)"
+ok "mem-lint flags generic 'run' as ERROR" "printf '%s' \"\$lintout\" | grep -q \"generic\""
+ok "mem-lint exits nonzero on errors" "! \"$BIN/mem-lint\" >/dev/null 2>&1"
+
+echo "== mem-try is read-only (no use_count change) =="
+uc0="$(sqlite3 "$MEM_DB" "SELECT use_count FROM memories WHERE slug='gcloud-deploy-v2';")"
+"$BIN/mem-try" query "push this live" "/Users/kevinzhu/svc" >/dev/null
+uc1="$(sqlite3 "$MEM_DB" "SELECT use_count FROM memories WHERE slug='gcloud-deploy-v2';")"
+ok "mem-try did not bump use_count" "[ \"$uc0\" = \"$uc1\" ]"
+
 echo "== consolidate (no-llm path) =="
 "$BIN/mem-consolidate" --no-llm >/dev/null
 ok "consolidate ran and reindexed" "[ -f \"$MEM_DB\" ]"

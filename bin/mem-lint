@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# mem-lint — static quality checks on memory files, focused on triggers and
+# injection budget. Catches the mechanical failure modes BEFORE they bite at
+# recall time. Exits nonzero if any ERROR-level issue is found.
+#
+#   mem-lint            lint every active memory across scopes
+#   mem-lint <file>     lint a single file
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/mem-lib.sh"; mem_init_tree
+
+# Tokens that, used as an action trigger, substring-match a huge fraction of
+# shell commands -> constant false-positive injection. Flag them.
+GENERIC="run test build start stop make get set add new go git cd ls cat echo cp mv rm node npm npx yarn pnpm bun python pip sh bash exec do it the to is of in on at"
+STOP="the to a an of in on at is be as it or and for with"
+
+errors=0; warns=0
+note() { printf '   %-5s %s\n' "$1" "$2"; case "$1" in ERROR) errors=$((errors+1)) ;; WARN) warns=$((warns+1)) ;; esac; }
+
+lint_one() {
+  local f="$1"
+  local slug type status trig body desc
+  slug="$(mem_field "$f" name)"; [ -z "$slug" ] && slug="$(basename "$f" .md)"
+  type="$(mem_field "$f" type)"; status="$(mem_field "$f" status)"; [ -z "$status" ] && status=active
+  [ "$status" != active ] && return 0
+  desc="$(mem_field "$f" description)"
+  trig="$(mem_field "$f" triggers)"
+  body="$(mem_body "$f" | tr -d '\n')"
+  echo "-- $slug ($type)"
+
+  # description present
+  [ -z "$desc" ] && note WARN "no description (weakens query-time recall)"
+
+  # injection budget
+  if [ "${#body}" -gt "$MEM_BUDGET" ]; then
+    note ERROR "body ${#body} chars > ${MEM_BUDGET} budget — will be truncated at recall; SPLIT into linked facts"
+  fi
+
+  # triggers: required for reference/project (user/feedback are typed core)
+  if [ -z "$trig" ]; then
+    case "$type" in
+      user|feedback) : ;;  # always in typed core; triggers optional
+      *) note WARN "no triggers — only keyword-recalled, won't catch job aliases/actions" ;;
+    esac
+    return 0
+  fi
+
+  # format
+  case "$trig" in *";"*) note ERROR "triggers use ';' — must be comma-separated" ;; esac
+
+  # per-token checks
+  seen=""
+  oldifs="$IFS"; IFS=','
+  for t in $trig; do
+    tt="$(printf '%s' "$t" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+    [ -z "$tt" ] && continue
+    # single-token analysis uses the first word for generic/short tests
+    first="${tt%% *}"
+    case " $seen " in *" $tt "*) note WARN "duplicate trigger: '$tt'" ;; esac
+    seen="$seen $tt"
+    if [ ${#first} -lt 3 ]; then
+      note WARN "trigger '$tt' too short (<3 chars) — never fires on action/command recall"
+    fi
+    case " $STOP " in *" $first "*) note WARN "trigger '$tt' is a stopword — useless for recall" ;; esac
+    case " $GENERIC " in *" $first "*) note ERROR "trigger '$tt' is dangerously generic — substring-matches most commands; will over-fire" ;; esac
+  done
+  IFS="$oldifs"
+}
+
+if [ $# -ge 1 ] && [ -f "$1" ]; then
+  lint_one "$1"
+else
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in MEMORY.md) continue ;; esac
+    lint_one "$f"
+  done <<EOF
+$(find "$MEM_GLOBAL" "$MEM_SHARED" "$MEM_PROJECTS" -name '*.md' -type f 2>/dev/null | sort)
+EOF
+fi
+
+echo "------------------------------------------------------------"
+echo "mem-lint: $errors error(s), $warns warning(s)"
+[ "$errors" -eq 0 ]

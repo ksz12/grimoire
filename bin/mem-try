@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# mem-try — READ-ONLY recall preview. Answers "if I typed/ran this, what would
+# recall surface, and why?" No use_count bumps, no markers, no logging — safe to
+# run repeatedly while tuning triggers.
+#
+#   mem-try query "<text>"  [cwd]   show every candidate ranked, mark which inject
+#   mem-try tool  "<command>" [cwd] show which memories a command would trigger
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/mem-lib.sh"
+MODE="${1:-query}"; TEXT="${2:-}"; CWD="${3:-$PWD}"
+K="${MEM_RECALL_K:-5}"
+[ -f "$MEM_DB" ] || { echo "no index at $MEM_DB"; exit 1; }
+PROJ="$(mem_project_slug "$CWD")"
+
+if [ "$MODE" = "query" ]; then
+  fq="$(mem_fts_query "$TEXT")"
+  echo "query text : $TEXT"
+  echo "FTS tokens : ${fq:-(none — would fall back to typed core only)}"
+  echo "scope      : global, fleet, project=$PROJ"
+  echo "------------------------------------------------------------"
+  [ -z "$fq" ] && { echo "(no significant tokens; only the always-on typed core would inject)"; exit 0; }
+  fq_esc="$(printf "%s" "$fq" | sed "s/'/''/g")"
+  sqlite3 -separator '|' "$MEM_DB" \
+    "SELECT m.slug, m.scope,
+            printf('%.2f', bm25(memories_fts,0.0,10.0,3.0,1.0)
+                   - CASE WHEN m.path LIKE '%/projects/$PROJ/%' THEN 0.6
+                          WHEN m.scope='fleet' THEN 0.3 ELSE 0 END
+                   - 0.15*m.use_count) AS final
+     FROM memories_fts f JOIN memories m ON m.slug=f.slug
+     WHERE memories_fts MATCH '$fq_esc' AND m.status='active'
+       AND (m.scope IN ('global','fleet') OR m.path LIKE '%/projects/$PROJ/%')
+       AND m.type NOT IN ('user','feedback')
+     ORDER BY final ASC;" 2>/dev/null \
+  | awk -F'|' -v k="$K" 'NF{ n++; mark=(n<=k)?" <- would inject":"";
+        printf "  %-28s %-8s score=%-7s%s\n", $1, "("$2")", $3, mark }
+      END{ if(!n) print "  (no matches — this query would surface nothing but the typed core)" }'
+  echo
+  echo "note: type=user/feedback memories always inject as the typed core (not shown here)."
+  exit 0
+fi
+
+if [ "$MODE" = "tool" ]; then
+  cmd="$(printf '%s' "$TEXT" | tr '[:upper:]' '[:lower:]')"
+  echo "command    : $TEXT"
+  echo "------------------------------------------------------------"
+  any=0
+  while IFS='|' read -r slug scope trig; do
+    [ -z "$slug" ] && continue
+    oldifs="$IFS"; IFS=','
+    for t in $trig; do
+      tt="$(printf '%s' "$t" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+      [ ${#tt} -lt 3 ] && continue
+      case "$cmd" in *"$tt"*) printf "  %-28s (%s) matched trigger: '%s'\n" "$slug" "$scope" "$tt"; any=1; break ;; esac
+    done
+    IFS="$oldifs"
+  done <<EOF
+$(sqlite3 -separator '|' "$MEM_DB" \
+  "SELECT slug,scope,triggers FROM memories
+   WHERE status='active' AND triggers<>''
+     AND (scope IN ('global','fleet') OR path LIKE '%/projects/$PROJ/%');" 2>/dev/null)
+EOF
+  [ "$any" -eq 0 ] && echo "  (no memory's triggers appear in this command)"
+  exit 0
+fi
+
+echo "usage: mem-try {query|tool} \"<text>\" [cwd]" >&2; exit 2

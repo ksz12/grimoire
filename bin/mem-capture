@@ -39,6 +39,17 @@ done
 [ -z "$NAME" ] && { echo "mem-capture: need --name or --desc" >&2; exit 2; }
 [ -z "$BODY" ] && { echo "mem-capture: need --body" >&2; exit 2; }
 
+# Budget guard: a body that exceeds the injection budget would be silently
+# truncated at recall time (lossy). Refuse it — the fact should be SPLIT into
+# concise linked facts. --force overrides (accepts the truncation knowingly).
+full="$BODY"; [ -n "$WHY" ] && full="$full $WHY"; [ -n "$HOW" ] && full="$full $HOW"
+if [ "${#full}" -gt "$MEM_BUDGET" ] && [ "$FORCE" -ne 1 ]; then
+  echo "mem-capture: body is ${#full} chars, over the ${MEM_BUDGET}-char injection budget." >&2
+  echo "  Split this into multiple concise facts linked with [[wikilinks]] (one job/concept each)," >&2
+  echo "  or pass --force to accept silent truncation at recall time." >&2
+  exit 3
+fi
+
 scope_dir() {
   case "$1" in
     global)  echo "$MEM_GLOBAL" ;;
@@ -75,22 +86,37 @@ if [ "$TRACK" = "inferred" ]; then
 fi
 
 # --- explicit track: dedup-on-write, then auto-commit ---
+# Two-stage: (1) FTS finds the best candidate match in scope, (2) a token-overlap
+# gate confirms it's *actually* a near-duplicate. Without (2), a single shared
+# common word (e.g. "push") would falsely merge unrelated memories.
+MEM_DEDUP_MIN="${MEM_DEDUP_MIN:-0.5}"   # min fraction of candidate tokens shared
 dest_dir="$(scope_dir "$SCOPE")"; mkdir -p "$dest_dir"
 dup=""
 if [ "$FORCE" -ne 1 ] && [ -f "$MEM_DB" ]; then
   fq="$(mem_fts_query "$DESC $BODY")"
   if [ -n "$fq" ]; then
     fq_esc="$(printf "%s" "$fq" | sed "s/'/''/g")"
-    dup="$(sqlite3 "$MEM_DB" \
+    cand="$(sqlite3 "$MEM_DB" \
       "SELECT m.path FROM memories_fts f JOIN memories m ON m.slug=f.slug
        WHERE memories_fts MATCH '$fq_esc' AND m.status='active' AND m.scope='$SCOPE'
        ORDER BY bm25(memories_fts) ASC LIMIT 1;" 2>/dev/null)"
+    if [ -n "$cand" ] && [ -f "$cand" ]; then
+      ov="$(mem_overlap "$DESC $BODY" "$(mem_field "$cand" triggers) $(mem_field "$cand" description) $(mem_body "$cand")")"
+      shared="${ov% *}"; total="${ov#* }"
+      # require >=2 shared tokens AND >= MEM_DEDUP_MIN of the candidate's tokens
+      pass="$(awk -v s="$shared" -v t="$total" -v m="$MEM_DEDUP_MIN" 'BEGIN{print (t>0 && s>=2 && (s/t)>=m)?1:0}')"
+      [ "$pass" = 1 ] && dup="$cand"
+      mem_log "dedup check vs $(basename "$cand"): shared=$shared/$total min=$MEM_DEDUP_MIN -> dup=${dup:+yes}"
+    fi
   fi
 fi
 
 if [ -n "$dup" ] && [ -f "$dup" ]; then
   existing_slug="$(mem_field "$dup" name)"
   if [ "$existing_slug" != "$NAME" ]; then SUPERSEDES="$existing_slug"; fi
+  # inherit triggers from the superseded memory if this update omitted them,
+  # so an update never silently loses job-recall coverage.
+  [ -z "$TRIGGERS" ] && TRIGGERS="$(mem_field "$dup" triggers)"
   dest="$dup"           # update in place (same file)
   [ "$existing_slug" != "$NAME" ] && dest="$dest_dir/$NAME.md"
   render | mem_atomic_write "$dest"

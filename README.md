@@ -36,8 +36,10 @@ bin/
   mem-capture      write a memory (--explicit auto-commit | --inferred queue)
   mem-consolidate  offline: use_count flush, expiry, semantic clustering, review proposals
   mem-review       human gate: list / show / approve / reject pending
+  mem-try          READ-ONLY recall preview — "what would this prompt/command surface, and why?"
+  mem-lint         static checks: generic/short/stopword triggers, over-budget bodies
 install.sh         take it live in ~/.claude (idempotent; --uninstall reverts)
-test.sh            end-to-end sandbox tests (touches nothing under ~/.claude)
+test.sh            end-to-end sandbox tests (19 checks; touches nothing under ~/.claude)
 ```
 
 ## Install / use
@@ -55,3 +57,14 @@ test.sh            end-to-end sandbox tests (touches nothing under ~/.claude)
 Install backs up real memory to `~/.claude/backups/` before moving it, leaves a
 symlink at the native path as a baseline, and adds its hooks *alongside* the
 existing fleet hooks (never replacing them).
+
+## Granularity & triggers
+
+One file = one concept that's **recalled, updated, and triggered together**. Keep
+bodies under the injection budget (`MEM_BUDGET`, default 700 chars) — `mem-capture`
+refuses over-budget bodies so they get split into concise linked facts instead of
+silently truncated. Triggers are validated, not trusted: `mem-lint` flags
+dangerously generic tokens (`run`, `test`) that would over-fire, and `mem-try`
+previews exactly what a prompt or command would recall before you commit. Dedup
+-on-write merges only on real token-overlap (≥50% of the candidate's tokens), so a
+single shared word never falsely supersedes an unrelated memory.

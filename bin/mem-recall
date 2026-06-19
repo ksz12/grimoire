@@ -52,7 +52,7 @@ if [ "$MODE" = "tool" ]; then
     done
     IFS="$oldifs"
     if [ "$hit" -eq 1 ]; then
-      out="$out- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-400)
+      out="$out- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-$MEM_BUDGET)
 "
       : >"$mdir/$slug"; matched="$matched $slug"
     fi
@@ -125,7 +125,7 @@ if [ -n "$core" ]; then
   emit "## Always-applies (global preferences)"
   printf '%s\n' "$core" | while IFS='|' read -r slug body; do
     [ -z "$slug" ] && continue
-    emit "- [$slug] $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-400)"
+    emit "- [$slug] $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-$MEM_BUDGET)"
     injected_slugs="$injected_slugs $slug"
   done
 fi
@@ -133,14 +133,14 @@ if [ -n "$hits" ]; then
   emit "## Relevant to this task"
   printf '%s\n' "$hits" | while IFS='|' read -r slug type scope body; do
     [ -z "$slug" ] && continue
-    emit "- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-400)"
+    emit "- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-$MEM_BUDGET)"
   done
 fi
 if [ -n "$hop" ]; then
   emit "## Related (linked)"
   printf '%s\n' "$hop" | while IFS='|' read -r slug type scope body; do
     [ -z "$slug" ] && continue
-    emit "- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-240)"
+    emit "- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-$MEM_BUDGET_HOP)"
   done
 fi
 emit "</recalled-memories>"

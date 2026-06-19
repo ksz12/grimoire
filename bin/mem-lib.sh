@@ -13,6 +13,12 @@ MEM_INBOX="$MEM_FLEET/inbox"
 MEM_PENDING="$MEM_FLEET/pending"   # consolidation/inferred proposals awaiting review
 MEM_LOG="$MEM_ROOT/memory.log"
 
+# Injection budget: max chars of a memory body that recall injects. A fact whose
+# body exceeds this is silently truncated (lossy) -> it should be SPLIT into
+# concise linked facts instead. Single source of truth for recall, capture, lint.
+MEM_BUDGET="${MEM_BUDGET:-700}"
+MEM_BUDGET_HOP="${MEM_BUDGET_HOP:-300}"   # linked (one-hop) items inject less
+
 mem_init_tree() {
   mkdir -p "$MEM_GLOBAL" "$MEM_PROJECTS" "$MEM_SHARED" "$MEM_INBOX" "$MEM_PENDING" 2>/dev/null
 }
@@ -78,14 +84,38 @@ mem_slugify() {
     | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//' | cut -c1-60
 }
 
-# Build a safe FTS5 MATCH expression from free text: alnum tokens, OR-joined,
-# each quoted, stopwords/short tokens dropped, capped. Empty -> empty (caller
-# should skip the MATCH query and fall back to typed core only).
-mem_fts_query() {
+# Significant tokens from free text: alnum, lowercased, >=3 chars, stopwords
+# dropped, deduped. One per line. Shared basis for FTS queries and dedup overlap.
+mem_tokens() {
   printf '%s' "$1" \
   | tr '[:upper:]' '[:lower:]' \
   | tr -c 'a-z0-9' '\n' \
   | awk 'length>=3 && $0 !~ /^(the|and|for|that|this|with|from|have|will|your|you|are|but|not|was|were|out|its|our|can|how|why|what|when|who|use|using|need|want|just|like|about|into|than|then|them|they|been|some|more|most|only|also|here|there)$/ { print }' \
-  | sort -u | head -24 \
+  | sort -u
+}
+
+# Build a safe FTS5 MATCH expression: significant tokens, OR-joined, each quoted,
+# capped. Empty -> empty (caller skips MATCH and falls back to typed core only).
+mem_fts_query() {
+  mem_tokens "$1" | head -24 \
   | awk '{printf (NR>1?" OR ":"") "\"%s\"", $0}'
+}
+
+# Overlap ratio between a candidate text and an existing memory's text, as a
+# fraction of the candidate's tokens that also appear in the existing one.
+# Prints "<shared> <cand_total>". Used to gate dedup-on-write so a single shared
+# common word (e.g. "push") does NOT count as a duplicate.
+mem_overlap() { # <candidate-text> <existing-text>
+  local cand exist
+  cand="$(mem_tokens "$1")"
+  exist=" $(mem_tokens "$2" | tr '\n' ' ') "
+  local total=0 shared=0 t
+  while IFS= read -r t; do
+    [ -z "$t" ] && continue
+    total=$((total+1))
+    case "$exist" in *" $t "*) shared=$((shared+1)) ;; esac
+  done <<EOF
+$cand
+EOF
+  printf '%s %s' "$shared" "$total"
 }
