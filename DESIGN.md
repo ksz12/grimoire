@@ -280,6 +280,26 @@ FTS-rank everything else against the task and inject top-K; expand wikilinks one
 hop. Semantic is an optional later re-ranker. This is "RAG, but the corpus is my
 own memories and the cheap ranker comes first."
 
+**Job-to-be-done recall (the relevance refinement that matters most).** Plain
+FTS over the prompt surfaces a memory only when the prompt happens to share its
+keywords — it misses "push this live" → *deploy to GCloud*. Fix on both sides:
+- **Memories declare `triggers:`** — the jobs they serve, plus aliases
+  (`deploy, ship, release, push live, production, gcloud, cloud run`). Triggers
+  are the **highest-weighted** FTS column (bm25 10/3/1 over triggers/desc/body),
+  so a job match beats incidental body overlap.
+- **Recall infers the job from two signal sources:** the prompt
+  (`UserPromptSubmit`) *and* the actions taken (`PostToolUse` on Bash — a command
+  containing a trigger pulls the memory in just-in-time, once per session). The
+  action path is the robust catch for jobs the prompt never named: you can't run
+  `gcloud run deploy` without revealing the job.
+- **The consolidator proposes `triggers:`** for untagged memories (offline,
+  review-gated), so tagging isn't all manual.
+
+Honest limit: without embeddings in the hot path, job *inference* is heuristic
+(trigger keywords + aliases + observed commands). It nails explicit jobs and most
+implicit ones; genuinely novel phrasings that share no trigger remain the
+offline-embedding upgrade path (§2c).
+
 ### 3.3 Capture trigger
 - **Model-initiated** (today): the model decides a fact is worth saving. High
   precision, but misses things and adds in-turn friction.

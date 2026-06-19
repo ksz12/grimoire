@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# test.sh — exercise the toolkit end-to-end against a throwaway sandbox.
+# Never touches ~/.claude. Run: ./test.sh
+set -u
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export MEM_ROOT="$ROOT/sandbox/memory"
+export MEM_DB="$MEM_ROOT/memory.db"
+BIN="$ROOT/bin"
+rm -rf "$MEM_ROOT"; mkdir -p "$MEM_ROOT"
+pass=0; fail=0
+ok()  { if eval "$2"; then echo "  PASS: $1"; pass=$((pass+1)); else echo "  FAIL: $1"; fail=$((fail+1)); fi; }
+
+echo "== capture =="
+"$BIN/mem-capture" --explicit --scope global --type feedback --name minimal-diffs \
+  --desc "keep diffs small and idiomatic" --body "Prefer minimal, idiomatic diffs; match surrounding code." >/dev/null
+# fleet scope: recallable from any project (job-trigger checks below)
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name gcloud-deploy \
+  --desc "how to deploy this service to google cloud" \
+  --triggers "deploy, ship, release, push live, production, gcloud, cloud run, google cloud" \
+  --body "Deploy via: gcloud run deploy svc --region us-central1. Build with cloudbuild.yaml first." >/dev/null
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name fleet-harness \
+  --desc "tmux multi-session supervisor" --triggers "fleet, tmux, background session, taskboard" \
+  --body "Fleet runs interactive Claude sessions in tmux; state under ~/.claude/fleet." >/dev/null
+# project scope: captured at this PWD, recalled at the SAME cwd (slug must match)
+"$BIN/mem-capture" --explicit --scope project --type project --name repo-css \
+  --desc "styling convention for this repo" --triggers "css, styling, frontend" \
+  --body "This repo uses vanilla CSS, no Tailwind." >/dev/null
+
+echo "== index =="
+"$BIN/mem-index" >/dev/null
+N="$(sqlite3 "$MEM_DB" 'SELECT count(*) FROM memories;')"
+ok "indexed 4 memories" "[ \"$N\" = 4 ]"
+
+echo "== typed core always loads =="
+core="$("$BIN/mem-recall" core "" "$ROOT")"
+ok "core injects global feedback" "printf '%s' \"\$core\" | grep -q minimal-diffs"
+
+echo "== job recall: explicit words =="
+q1="$("$BIN/mem-recall" query "deploy this to google cloud" "/Users/kevinzhu/svc")"
+ok "explicit gcloud job recalls gcloud-deploy" "printf '%s' \"\$q1\" | grep -q gcloud-deploy"
+
+echo "== job recall: alias (no shared keyword with title) =="
+q2="$("$BIN/mem-recall" query "can you push this live to production" "/Users/kevinzhu/svc")"
+ok "alias 'push live/production' recalls gcloud-deploy" "printf '%s' \"\$q2\" | grep -q gcloud-deploy"
+
+echo "== project scope: recalled only at matching cwd =="
+p1="$("$BIN/mem-recall" query "what styling does this repo use" "$ROOT")"
+ok "project memory recalls at its own cwd" "printf '%s' \"\$p1\" | grep -q repo-css"
+p2="$("$BIN/mem-recall" query "what styling does this repo use" "/Users/kevinzhu/other")"
+ok "project memory hidden from a different project" "! printf '%s' \"\$p2\" | grep -q repo-css"
+
+echo "== action-time recall via tool command =="
+t1="$("$BIN/mem-recall" tool "gcloud run deploy svc --region us-central1" "/Users/kevinzhu/svc")"
+ok "running gcloud triggers gcloud-deploy" "printf '%s' \"\$t1\" | grep -q gcloud-deploy"
+t2="$("$BIN/mem-recall" tool "gcloud run deploy svc" "/Users/kevinzhu/svc")"
+ok "second identical action is deduped (once per session)" "[ -z \"\$t2\" ]"
+
+echo "== dedup-on-write =="
+"$BIN/mem-capture" --explicit --scope global --type feedback --name small-diffs \
+  --desc "keep diffs small and idiomatic" --body "Keep diffs small and idiomatic." >/dev/null
+sup="$(sqlite3 "$MEM_DB" "SELECT count(*) FROM memories WHERE status='superseded';")"
+ok "near-duplicate supersedes the original" "[ \"$sup\" -ge 1 ]"
+
+echo "== inferred capture is gated (not auto-committed) =="
+"$BIN/mem-capture" --inferred --session test --type project --name hunch \
+  --desc "an inferred hunch" --body "Maybe prefer X." >/dev/null
+ok "inferred goes to inbox" "[ \"\$($BIN/mem-review count)\" -ge 1 ]"
+ok "inferred is NOT in the live index" "[ -z \"\$(sqlite3 \"$MEM_DB\" \"SELECT slug FROM memories WHERE slug='hunch';\")\" ]"
+
+echo "== consolidate (no-llm path) =="
+"$BIN/mem-consolidate" --no-llm >/dev/null
+ok "consolidate ran and reindexed" "[ -f \"$MEM_DB\" ]"
+
+echo
+echo "RESULT: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

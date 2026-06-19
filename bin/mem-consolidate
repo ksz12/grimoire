@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# mem-consolidate — offline, review-gated maintenance pass (design §3.5/§3.7).
+# Single writer to fleet/shared. NEVER auto-applies content changes; it:
+#   1. flushes live use_count from the DB back into frontmatter (coarse buckets)
+#   2. flips expired project facts to status: archived
+#   3. semantically CLUSTERS related memories via one batched `claude -p` call
+#      and writes a consolidation PROPOSAL into fleet/pending for human review
+#      (incl. directive->context rewrites and contradiction flags)
+#   4. rebuilds the index
+# Run from cron/launchd weekly, or by hand. Safe to run anytime (locked).
+#
+# Usage: mem-consolidate [--no-llm]
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/mem-lib.sh"; mem_init_tree
+NO_LLM=0; [ "${1:-}" = "--no-llm" ] && NO_LLM=1
+
+LOCK="$MEM_FLEET/.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  echo "mem-consolidate: another run holds the lock ($LOCK); exiting." >&2
+  exit 0
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+[ -f "$MEM_DB" ] || "$DIR/mem-index" --quiet
+
+# --- 1. flush use_count DB -> frontmatter (round to nearest 5 to limit churn) ---
+flushed=0
+while IFS='|' read -r path uc; do
+  [ -f "$path" ] || continue
+  bucket=$(( ( (uc + 2) / 5 ) * 5 ))
+  cur="$(mem_field "$path" use_count)"; case "$cur" in ''|*[!0-9]*) cur=0 ;; esac
+  [ "$bucket" -eq "$cur" ] && continue
+  if grep -q '^use_count:' "$path"; then
+    sed -i.bak "s/^use_count:.*/use_count: $bucket/" "$path" && rm -f "$path.bak"
+  else
+    # insert before closing frontmatter '---' (second line matching ^---$)
+    awk -v b="$bucket" 'BEGIN{c=0} /^---$/{c++; if(c==2){print "use_count: " b}} {print}' \
+      "$path" >"$path.tmp.$$" && mv -f "$path.tmp.$$" "$path"
+  fi
+  flushed=$((flushed+1))
+done <<EOF
+$(sqlite3 -separator '|' "$MEM_DB" "SELECT path, use_count FROM memories WHERE use_count>0;" 2>/dev/null)
+EOF
+mem_log "consolidate: flushed use_count on $flushed files"
+
+# --- 2. expire project facts past their date ---
+today="$(date -u +%Y-%m-%d)"
+expired=0
+while IFS= read -r path; do
+  [ -f "$path" ] || continue
+  exp="$(mem_field "$path" expires)"; [ -z "$exp" ] && continue
+  if [ "$exp" \< "$today" ]; then
+    sed -i.bak 's/^status: active/status: archived/' "$path" && rm -f "$path.bak"
+    expired=$((expired+1))
+  fi
+done <<EOF
+$(grep -rl '^expires:' "$MEM_PROJECTS" "$MEM_GLOBAL" "$MEM_SHARED" 2>/dev/null)
+EOF
+[ "$expired" -gt 0 ] && mem_log "consolidate: archived $expired expired memories"
+
+# --- 3. semantic clustering proposal (review-gated) ---
+n="$(find "$MEM_GLOBAL" "$MEM_SHARED" "$MEM_PROJECTS" -name '*.md' -type f 2>/dev/null | wc -l | tr -d ' ')"
+inbox_n="$(find "$MEM_INBOX" -name '*.md' -type f 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$NO_LLM" -eq 0 ] && command -v claude >/dev/null 2>&1 && [ "$n" -ge 6 ]; then
+  manifest="$(sqlite3 -separator ' :: ' "$MEM_DB" \
+    "SELECT slug, type, scope, substr(replace(description||' | '||body,char(10),' '),1,200)
+     FROM memories WHERE status='active' ORDER BY scope, type;" 2>/dev/null)"
+  prompt="You are maintaining a personal AI memory store. Each line is: slug :: type :: scope :: text.
+Identify: (A) CLUSTERS of memories that overlap semantically and should be merged into one (give the slugs and a proposed merged fact); (B) bare DIRECTIVES that should be rewritten as why-backed context (e.g. 'Never use X' -> 'We use Y because Z (supersedes X)'); (C) any pairs that CONTRADICT each other; (D) for each memory, proposed 'triggers:' — the jobs-to-be-done that should recall it, as comma-separated cues PLUS common aliases (e.g. for a GCloud deploy note: 'deploy, ship, release, push live, production, gcloud, cloud run'). Be conservative on A-C; be generous on D. Output concise markdown. If nothing in A-C is worth changing and all memories already have good triggers, say 'No consolidation needed.'
+
+MEMORIES:
+$manifest"
+  out="$(printf '%s' "$prompt" | claude -p 2>/dev/null)"
+  if [ -n "$out" ] && ! printf '%s' "$out" | grep -qi '^No consolidation needed'; then
+    rep="$MEM_PENDING/consolidation-$(date -u +%Y%m%d-%H%M%S).md"
+    { echo "# Consolidation proposal ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+      echo; echo "> Review-gated. Nothing here is applied. Approve edits by hand, then run mem-index."
+      echo; echo "$out"; } | mem_atomic_write "$rep"
+    mem_log "consolidate: proposal written $rep"
+    echo "consolidation proposal -> $rep"
+  else
+    echo "consolidation: nothing to propose"
+  fi
+else
+  echo "consolidation: skipped LLM clustering (n=$n, inbox=$inbox_n)"
+fi
+
+"$DIR/mem-index" --quiet
+echo "consolidate done. pending review: $(find "$MEM_INBOX" "$MEM_PENDING" -name '*.md' 2>/dev/null | wc -l | tr -d ' ') item(s)."

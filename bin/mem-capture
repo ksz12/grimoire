@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# mem-capture — write a memory. Two tracks (design §3.3):
+#   --explicit : high-precision "remember X" -> auto-commit to the scope dir
+#   --inferred : transcript-inferred -> drafted into fleet/inbox for review
+# Dedup-on-write: an FTS near-match on the canonical store -> UPDATE in place
+# instead of adding a duplicate (mem0 ADD/UPDATE semantics, §3.4) unless --force.
+#
+# Usage:
+#   mem-capture --explicit --scope global --type feedback \
+#     --name minimal-diffs --desc "keep diffs small" --body "Prefer minimal, idiomatic diffs." \
+#     [--why "..."] [--how "..."] [--supersedes old-slug] [--expires YYYY-MM-DD] [--force]
+#   mem-capture --inferred --session <name> --type project --name x --desc "..." --body "..."
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/mem-lib.sh"; mem_init_tree
+
+TRACK=explicit SCOPE=global TYPE=reference NAME="" DESC="" BODY="" WHY="" HOW=""
+SUPERSEDES="" EXPIRES="" SESSION="" TRIGGERS="" FORCE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --explicit) TRACK=explicit ;;
+    --inferred) TRACK=inferred ;;
+    --scope) SCOPE="$2"; shift ;;
+    --type) TYPE="$2"; shift ;;
+    --name) NAME="$2"; shift ;;
+    --desc) DESC="$2"; shift ;;
+    --body) BODY="$2"; shift ;;
+    --why) WHY="$2"; shift ;;
+    --how) HOW="$2"; shift ;;
+    --triggers) TRIGGERS="$2"; shift ;;   # job cues + aliases, comma-separated
+    --supersedes) SUPERSEDES="$2"; shift ;;
+    --expires) EXPIRES="$2"; shift ;;
+    --session) SESSION="$2"; shift ;;
+    --force) FORCE=1 ;;
+    *) echo "mem-capture: unknown arg $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ -z "$NAME" ] && NAME="$(mem_slugify "$DESC")"
+[ -z "$NAME" ] && { echo "mem-capture: need --name or --desc" >&2; exit 2; }
+[ -z "$BODY" ] && { echo "mem-capture: need --body" >&2; exit 2; }
+
+scope_dir() {
+  case "$1" in
+    global)  echo "$MEM_GLOBAL" ;;
+    fleet)   echo "$MEM_SHARED" ;;
+    project) mem_project_dir "$PWD" ;;
+    *) echo "$MEM_GLOBAL" ;;
+  esac
+}
+
+render() {  # render a full memory file to stdout
+  printf -- '---\n'
+  printf 'name: %s\n' "$NAME"
+  printf 'description: %s\n' "$DESC"
+  printf 'metadata:\n  type: %s\n  node_type: memory\n' "$TYPE"
+  printf 'status: active\n'
+  [ -n "$TRIGGERS" ] && printf 'triggers: %s\n' "$TRIGGERS"
+  [ -n "$SUPERSEDES" ] && printf 'supersedes: %s\n' "$SUPERSEDES"
+  [ -n "$EXPIRES" ] && printf 'expires: %s\n' "$EXPIRES"
+  printf 'use_count: 0\n'
+  printf -- '---\n\n'
+  printf '%s\n' "$BODY"
+  [ -n "$WHY" ] && printf '\n**Why:** %s\n' "$WHY"
+  [ -n "$HOW" ] && printf '**How to apply:** %s\n' "$HOW"
+}
+
+if [ "$TRACK" = "inferred" ]; then
+  # Inferred memories never auto-commit; they queue for review.
+  fn="${SESSION:-session}-$(date -u +%Y%m%d%H%M%S)-$NAME.md"
+  dest="$MEM_INBOX/$fn"
+  render | mem_atomic_write "$dest"
+  mem_log "inferred queued: $dest"
+  echo "queued for review: $dest"
+  exit 0
+fi
+
+# --- explicit track: dedup-on-write, then auto-commit ---
+dest_dir="$(scope_dir "$SCOPE")"; mkdir -p "$dest_dir"
+dup=""
+if [ "$FORCE" -ne 1 ] && [ -f "$MEM_DB" ]; then
+  fq="$(mem_fts_query "$DESC $BODY")"
+  if [ -n "$fq" ]; then
+    fq_esc="$(printf "%s" "$fq" | sed "s/'/''/g")"
+    dup="$(sqlite3 "$MEM_DB" \
+      "SELECT m.path FROM memories_fts f JOIN memories m ON m.slug=f.slug
+       WHERE memories_fts MATCH '$fq_esc' AND m.status='active' AND m.scope='$SCOPE'
+       ORDER BY bm25(memories_fts) ASC LIMIT 1;" 2>/dev/null)"
+  fi
+fi
+
+if [ -n "$dup" ] && [ -f "$dup" ]; then
+  existing_slug="$(mem_field "$dup" name)"
+  if [ "$existing_slug" != "$NAME" ]; then SUPERSEDES="$existing_slug"; fi
+  dest="$dup"           # update in place (same file)
+  [ "$existing_slug" != "$NAME" ] && dest="$dest_dir/$NAME.md"
+  render | mem_atomic_write "$dest"
+  if [ "$dest" != "$dup" ]; then
+    # supersede the old file rather than delete (non-destructive, §3.4)
+    sed -i.bak 's/^status: active/status: superseded/' "$dup" 2>/dev/null && rm -f "$dup.bak"
+    grep -q '^status:' "$dup" 2>/dev/null || printf 'status: superseded\n' >>"$dup"
+  fi
+  mem_log "explicit update (dup of $existing_slug): $dest"
+  echo "updated (near-duplicate of '$existing_slug'): $dest"
+else
+  dest="$dest_dir/$NAME.md"
+  render | mem_atomic_write "$dest"
+  mem_log "explicit committed: $dest"
+  echo "committed: $dest"
+fi
+
+"$DIR/mem-index" --quiet 2>/dev/null

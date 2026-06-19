@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# mem-recall — emit a recall block to stdout for hook injection.
+# HOT PATH: pure sqlite, no network, must be fast and never fail a session.
+#
+#   mem-recall core [cwd]            -> always-load typed core (SessionStart)
+#   mem-recall query "<text>" [cwd]  -> typed core + task-ranked recall (UserPromptSubmit)
+#   mem-recall tool "<command>" [cwd]-> action-triggered recall (PostToolUse)
+#
+# Job-to-be-done recall: memories declare `triggers:` (job cues + aliases). At
+# query time those are weighted highest in bm25 so a job match beats incidental
+# body overlap; at tool time a command containing a trigger pulls the memory in
+# just-in-time (caught even when the prompt never named the job).
+#
+# Ranking: FTS5 bm25 (lower=better) over (triggers, description, body) weighted
+# 10/3/1, with a scope-precedence bias (project > fleet > global) and
+# recency/use_count tie-breaks. Recency is the file mtime; use_count is bumped
+# live in the DB and flushed to frontmatter by the consolidator.
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/mem-lib.sh"
+MODE="${1:-core}"; QUERY="${2:-}"; CWD="${3:-$PWD}"
+K="${MEM_RECALL_K:-5}"
+
+[ -f "$MEM_DB" ] || exit 0   # no index yet -> inject nothing (graceful)
+PROJ="$(mem_project_slug "$CWD")"
+
+emit() { printf '%s\n' "$1"; }
+
+# resolve fleet session name (for once-per-session dedupe + injection log)
+mem_name() {
+  local n="${FLEET_SESSION_NAME:-}" fidx="$HOME/.claude/fleet/index.json"
+  [ -z "$n" ] && [ -f "$fidx" ] && n="$(jq -r --arg c "$CWD" '.[$c] // empty' "$fidx" 2>/dev/null)"
+  printf '%s' "${n:-_}"
+}
+
+# --- action-time recall (PostToolUse): a command that names a job-trigger pulls
+# the matching memory in, once per session. This is the robust catch for jobs
+# the prompt never spelled out (e.g. `gcloud run deploy` after "push this live").
+if [ "$MODE" = "tool" ]; then
+  cmd="$(printf '%s' "$QUERY" | tr '[:upper:]' '[:lower:]')"
+  [ -z "$cmd" ] && exit 0
+  mdir="$MEM_ROOT/.injected/$(mem_name)"; mkdir -p "$mdir" 2>/dev/null
+  out=""; matched=""
+  while IFS='|' read -r slug type scope trig body; do
+    [ -z "$slug" ] && continue
+    [ -f "$mdir/$slug" ] && continue
+    hit=0
+    oldifs="$IFS"; IFS=','
+    for t in $trig; do
+      tt="$(printf '%s' "$t" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+      [ ${#tt} -lt 3 ] && continue
+      case "$cmd" in *"$tt"*) hit=1; break ;; esac
+    done
+    IFS="$oldifs"
+    if [ "$hit" -eq 1 ]; then
+      out="$out- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-400)
+"
+      : >"$mdir/$slug"; matched="$matched $slug"
+    fi
+  done <<EOF
+$(sqlite3 -separator '|' "$MEM_DB" \
+  "SELECT slug,type,scope,triggers,replace(replace(body,char(10),char(32)),char(13),char(32)) FROM memories
+   WHERE status='active' AND triggers<>''
+     AND (scope IN ('global','fleet') OR path LIKE '%/projects/$PROJ/%');" 2>/dev/null)
+EOF
+  if [ -n "$out" ]; then
+    emit "<recalled-memories source=\"structured-memory\" trigger=\"action\">"
+    emit "## Relevant to what you're doing"
+    printf '%s' "$out"
+    emit "</recalled-memories>"
+    inlist="$(printf '%s\n' $matched | sed "s/'/''/g" | awk 'NF{printf (NR>1?",":"")"\x27%s\x27",$0}')"
+    [ -n "$inlist" ] && sqlite3 "$MEM_DB" "UPDATE memories SET use_count=use_count+1 WHERE slug IN ($inlist);" 2>/dev/null
+  fi
+  exit 0
+fi
+
+# --- typed core: global user/feedback, always relevant ---
+core="$(sqlite3 -separator '|' "$MEM_DB" \
+  "SELECT slug, replace(replace(body,char(10),char(32)),char(13),char(32)) FROM memories
+   WHERE scope='global' AND status='active' AND type IN ('user','feedback')
+   ORDER BY type='user' DESC, mtime DESC;" 2>/dev/null)"
+
+# --- task-ranked recall ---
+hits=""; injected_slugs=""
+if [ "$MODE" = "query" ]; then
+  fq="$(mem_fts_query "$QUERY")"
+  if [ -n "$fq" ]; then
+    fq_esc="$(printf "%s" "$fq" | sed "s/'/''/g")"
+    hits="$(sqlite3 -separator '|' "$MEM_DB" \
+      "SELECT m.slug, m.type, m.scope, replace(replace(m.body,char(10),char(32)),char(13),char(32))
+       FROM memories_fts f JOIN memories m ON m.slug=f.slug
+       WHERE memories_fts MATCH '$fq_esc'
+         AND m.status='active'
+         AND (m.scope IN ('global','fleet') OR m.path LIKE '%/projects/$PROJ/%')
+         AND m.type NOT IN ('user','feedback')
+       ORDER BY ( bm25(memories_fts, 0.0, 10.0, 3.0, 1.0)
+                  - CASE WHEN m.path LIKE '%/projects/$PROJ/%' THEN 0.6
+                         WHEN m.scope='fleet' THEN 0.3 ELSE 0 END
+                  - 0.15*m.use_count ) ASC,
+                m.mtime DESC
+       LIMIT $K;" 2>/dev/null)"
+  fi
+fi
+
+# --- one wikilink hop: pull neighbors of hit slugs (deduped, capped) ---
+hop=""
+if [ -n "$hits" ]; then
+  hitslugs="$(printf '%s\n' "$hits" | awk -F'|' '{print $1}')"
+  inlist="$(printf '%s' "$hitslugs" | sed "s/'/''/g" | awk 'NF{printf (NR>1?",":"")"\x27%s\x27",$0}')"
+  if [ -n "$inlist" ]; then
+    hop="$(sqlite3 -separator '|' "$MEM_DB" \
+      "SELECT DISTINCT m.slug, m.type, m.scope, replace(replace(m.body,char(10),char(32)),char(13),char(32))
+       FROM links l JOIN memories m ON m.slug=l.dst
+       WHERE l.src IN ($inlist) AND m.status='active'
+         AND m.slug NOT IN ($inlist)
+       LIMIT 3;" 2>/dev/null)"
+  fi
+fi
+
+# --- nothing at all? stay silent ---
+[ -z "$core" ] && [ -z "$hits" ] && [ -z "$hop" ] && exit 0
+
+# --- render ---
+emit "<recalled-memories source=\"structured-memory\">"
+if [ -n "$core" ]; then
+  emit "## Always-applies (global preferences)"
+  printf '%s\n' "$core" | while IFS='|' read -r slug body; do
+    [ -z "$slug" ] && continue
+    emit "- [$slug] $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-400)"
+    injected_slugs="$injected_slugs $slug"
+  done
+fi
+if [ -n "$hits" ]; then
+  emit "## Relevant to this task"
+  printf '%s\n' "$hits" | while IFS='|' read -r slug type scope body; do
+    [ -z "$slug" ] && continue
+    emit "- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-400)"
+  done
+fi
+if [ -n "$hop" ]; then
+  emit "## Related (linked)"
+  printf '%s\n' "$hop" | while IFS='|' read -r slug type scope body; do
+    [ -z "$slug" ] && continue
+    emit "- [$slug] ($type/$scope) $(printf '%s' "$body" | tr '\n' ' ' | cut -c1-240)"
+  done
+fi
+emit "</recalled-memories>"
+
+# --- effectiveness loop: log injected slugs + bump use_count (best-effort) ---
+all_slugs="$( { printf '%s\n' "$core" "$hits" "$hop"; } | awk -F'|' 'NF{print $1}' | sort -u )"
+if [ -n "$all_slugs" ]; then
+  inlist="$(printf '%s' "$all_slugs" | sed "s/'/''/g" | awk 'NF{printf (NR>1?",":"")"\x27%s\x27",$0}')"
+  [ -n "$inlist" ] && sqlite3 "$MEM_DB" "UPDATE memories SET use_count=use_count+1 WHERE slug IN ($inlist);" 2>/dev/null
+  # injection log: into the fleet session json if resolvable, else a flat log.
+  name="${FLEET_SESSION_NAME:-}"
+  fidx="$HOME/.claude/fleet/index.json"
+  [ -z "$name" ] && [ -f "$fidx" ] && name="$(jq -r --arg c "$CWD" '.[$c] // empty' "$fidx" 2>/dev/null)"
+  sfile="$HOME/.claude/fleet/sessions/$name.json"
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  slugs_json="$(printf '%s\n' "$all_slugs" | jq -R . | jq -cs .)"
+  if [ -n "$name" ] && [ -f "$sfile" ]; then
+    tmp="$sfile.mtmp.$$"
+    jq --argjson s "$slugs_json" --arg t "$ts" \
+      '.injected_memories = ((.injected_memories // []) + [{ts:$t, slugs:$s}] | .[-20:])' \
+      "$sfile" >"$tmp" 2>/dev/null && mv -f "$tmp" "$sfile" || rm -f "$tmp"
+  else
+    printf '%s %s %s\n' "$ts" "${name:-?}" "$(printf '%s' "$all_slugs" | tr '\n' ',')" >>"$MEM_ROOT/injections.log" 2>/dev/null
+  fi
+fi
+exit 0

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# mem-review — human gate for inferred/contributed memories and consolidation
+# proposals. Inbox memories are real memory files awaiting promotion; pending
+# consolidation-*.md are reports you apply by hand.
+#
+#   mem-review list
+#   mem-review show <file>
+#   mem-review approve <inbox-file> [--scope global|fleet|project]
+#   mem-review reject  <file>
+#   mem-review count                 # pending item count (dashboard)
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/mem-lib.sh"; mem_init_tree
+CMD="${1:-list}"; shift 2>/dev/null || true
+
+pending_files() { find "$MEM_INBOX" "$MEM_PENDING" -name '*.md' -type f 2>/dev/null | sort; }
+
+case "$CMD" in
+  count) pending_files | wc -l | tr -d ' ' ;;
+
+  list)
+    n=0
+    while IFS= read -r f; do
+      [ -z "$f" ] && continue
+      n=$((n+1))
+      kind=inbox; case "$f" in "$MEM_PENDING"/*) kind=proposal ;; esac
+      desc="$(mem_field "$f" description)"; [ -z "$desc" ] && desc="$(basename "$f")"
+      printf '%2d. [%s] %s\n      %s\n' "$n" "$kind" "$(basename "$f")" "$desc"
+    done <<EOF
+$(pending_files)
+EOF
+    [ "$n" -eq 0 ] && echo "nothing pending review."
+    ;;
+
+  show)
+    f="${1:?usage: mem-review show <file>}"
+    [ -f "$f" ] || f="$MEM_INBOX/$1"; [ -f "$f" ] || f="$MEM_PENDING/$1"
+    [ -f "$f" ] && cat "$f" || { echo "not found: $1" >&2; exit 1; }
+    ;;
+
+  approve)
+    f="${1:?usage: mem-review approve <inbox-file> [--scope ...]}"; shift 2>/dev/null || true
+    [ -f "$f" ] || f="$MEM_INBOX/$1"
+    [ -f "$f" ] || { echo "not found (only inbox memories are approvable): $1" >&2; exit 1; }
+    case "$f" in "$MEM_PENDING"/*) echo "consolidation proposals are applied by hand; edit files then run mem-index." >&2; exit 1 ;; esac
+    SCOPE=global; [ "${1:-}" = "--scope" ] && SCOPE="$2"
+    case "$SCOPE" in
+      global) dest_dir="$MEM_GLOBAL" ;;
+      fleet)  dest_dir="$MEM_SHARED" ;;
+      project) dest_dir="$(mem_project_dir "$PWD")" ;;
+      *) dest_dir="$MEM_GLOBAL" ;;
+    esac
+    mkdir -p "$dest_dir"
+    slug="$(mem_field "$f" name)"; [ -z "$slug" ] && slug="$(basename "$f" .md)"
+    mv -f "$f" "$dest_dir/$slug.md"
+    "$DIR/mem-index" --quiet
+    echo "approved -> $dest_dir/$slug.md"
+    ;;
+
+  reject)
+    f="${1:?usage: mem-review reject <file>}"
+    [ -f "$f" ] || f="$MEM_INBOX/$1"; [ -f "$f" ] || f="$MEM_PENDING/$1"
+    [ -f "$f" ] || { echo "not found: $1" >&2; exit 1; }
+    mkdir -p "$MEM_ROOT/rejected"
+    mv -f "$f" "$MEM_ROOT/rejected/$(basename "$f")"
+    echo "rejected (moved to $MEM_ROOT/rejected/)"
+    ;;
+
+  *) echo "usage: mem-review {list|show|approve|reject|count}" >&2; exit 2 ;;
+esac

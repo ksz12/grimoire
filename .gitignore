@@ -1,3 +1,7 @@
 # derived, disposable memory index — never source of truth
 memory.db
 *.db
+sandbox/
+*.db
+*.db-wal
+*.db-shal
