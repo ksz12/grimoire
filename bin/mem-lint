@@ -30,6 +30,12 @@ lint_one() {
   # description present
   [ -z "$desc" ] && note WARN "no description (weakens query-time recall)"
 
+  # negative-storage admission: durable non-preference facts should justify themselves
+  case "$type" in
+    user|feedback) : ;;
+    *) [ -z "$(mem_field "$f" expected_use)" ] && note WARN "no expected_use (what failure does this prevent? trivia accumulates without it)" ;;
+  esac
+
   # injection budget
   if [ "${#body}" -gt "$MEM_BUDGET" ]; then
     note ERROR "body ${#body} chars > ${MEM_BUDGET} budget — will be truncated at recall; SPLIT into linked facts"

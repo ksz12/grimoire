@@ -18,6 +18,10 @@ MEM_LOG="$MEM_ROOT/memory.log"
 # concise linked facts instead. Single source of truth for recall, capture, lint.
 MEM_BUDGET="${MEM_BUDGET:-700}"
 MEM_BUDGET_HOP="${MEM_BUDGET_HOP:-300}"   # linked (one-hop) items inject less
+# Hard ceiling on total chars injected per event (admission control): once a
+# recall block reaches this, no further cards/guardrails/neighbors are added.
+# The always-on typed core is exempt (it must be resident), but counts toward it.
+MEM_EVENT_BUDGET="${MEM_EVENT_BUDGET:-1600}"
 
 mem_init_tree() {
   mkdir -p "$MEM_GLOBAL" "$MEM_PROJECTS" "$MEM_SHARED" "$MEM_INBOX" "$MEM_PENDING" 2>/dev/null

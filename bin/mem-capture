@@ -14,7 +14,7 @@ set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/mem-lib.sh"; mem_init_tree
 
 TRACK=explicit SCOPE=global TYPE=reference NAME="" DESC="" BODY="" WHY="" HOW=""
-SUPERSEDES="" EXPIRES="" SESSION="" TRIGGERS="" FORCE=0
+SUPERSEDES="" EXPIRES="" SESSION="" TRIGGERS="" EXPECTED="" CONFIDENCE="" FORCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --explicit) TRACK=explicit ;;
@@ -27,6 +27,8 @@ while [ $# -gt 0 ]; do
     --why) WHY="$2"; shift ;;
     --how) HOW="$2"; shift ;;
     --triggers) TRIGGERS="$2"; shift ;;   # job cues + aliases, comma-separated
+    --expected-use) EXPECTED="$2"; shift ;; # when this saves tokens / prevents a mistake
+    --confidence) CONFIDENCE="$2"; shift ;; # low -> renders as a verify-first guardrail
     --supersedes) SUPERSEDES="$2"; shift ;;
     --expires) EXPIRES="$2"; shift ;;
     --session) SESSION="$2"; shift ;;
@@ -50,6 +52,14 @@ if [ "${#full}" -gt "$MEM_BUDGET" ] && [ "$FORCE" -ne 1 ]; then
   exit 3
 fi
 
+# Negative-storage admission: a durable, non-preference memory should justify its
+# carrying cost — state when it'll save tokens / prevent a mistake. Warn (don't
+# block) when it's missing; the /remember and /conclude skills always supply it.
+if [ -z "$EXPECTED" ] && [ "$TYPE" != user ] && [ "$TYPE" != feedback ] && [ -z "${MEM_QUIET:-}" ]; then
+  echo "mem-capture: note — no --expected-use given. A durable '$TYPE' memory should say" >&2
+  echo "  when it helps (the failure it prevents). Consider adding --expected-use \"...\"." >&2
+fi
+
 scope_dir() {
   case "$1" in
     global)  echo "$MEM_GLOBAL" ;;
@@ -66,6 +76,8 @@ render() {  # render a full memory file to stdout
   printf 'metadata:\n  type: %s\n  node_type: memory\n' "$TYPE"
   printf 'status: active\n'
   [ -n "$TRIGGERS" ] && printf 'triggers: %s\n' "$TRIGGERS"
+  [ -n "$CONFIDENCE" ] && printf 'confidence: %s\n' "$CONFIDENCE"
+  [ -n "$EXPECTED" ] && printf 'expected_use: %s\n' "$EXPECTED"
   [ -n "$SUPERSEDES" ] && printf 'supersedes: %s\n' "$SUPERSEDES"
   [ -n "$EXPIRES" ] && printf 'expires: %s\n' "$EXPIRES"
   printf 'use_count: 0\n'
@@ -114,9 +126,10 @@ fi
 if [ -n "$dup" ] && [ -f "$dup" ]; then
   existing_slug="$(mem_field "$dup" name)"
   if [ "$existing_slug" != "$NAME" ]; then SUPERSEDES="$existing_slug"; fi
-  # inherit triggers from the superseded memory if this update omitted them,
-  # so an update never silently loses job-recall coverage.
+  # inherit triggers/expected_use from the superseded memory if this update
+  # omitted them, so an update never silently loses coverage or its justification.
   [ -z "$TRIGGERS" ] && TRIGGERS="$(mem_field "$dup" triggers)"
+  [ -z "$EXPECTED" ] && EXPECTED="$(mem_field "$dup" expected_use)"
   dest="$dup"           # update in place (same file)
   [ "$existing_slug" != "$NAME" ] && dest="$dest_dir/$NAME.md"
   render | mem_atomic_write "$dest"

@@ -29,7 +29,7 @@ PRAGMA journal_mode=WAL;
 CREATE TABLE memories(
   slug TEXT, path TEXT, scope TEXT, type TEXT, status TEXT,
   supersedes TEXT, expires TEXT, title TEXT, description TEXT,
-  triggers TEXT, body TEXT, mtime INTEGER, use_count INTEGER DEFAULT 0
+  triggers TEXT, confidence TEXT, body TEXT, mtime INTEGER, use_count INTEGER DEFAULT 0
 );
 -- FTS column order matters: triggers first so it can be weighted highest at
 -- query time (a job-trigger match should beat an incidental body match).
@@ -52,13 +52,14 @@ while IFS= read -r f; do
   expires="$(mem_field "$f" expires)"
   desc="$(mem_field "$f" description)"
   triggers="$(mem_field "$f" triggers)"
+  confidence="$(mem_field "$f" confidence)"
   uc="$(mem_field "$f" use_count)"; case "$uc" in ''|*[!0-9]*) uc=0 ;; esac
   body="$(mem_body "$f")"
   title="$(printf '%s' "$body" | grep -m1 . )"
   mtime="$(stat -f %m "$f" 2>/dev/null || echo 0)"
 
   sqlite3 "$tmpdb" \
-    "INSERT INTO memories VALUES('$(sqlesc "$slug")','$(sqlesc "$f")','$scope','$(sqlesc "$type")','$(sqlesc "$status")','$(sqlesc "$supersedes")','$(sqlesc "$expires")','$(sqlesc "$title")','$(sqlesc "$desc")','$(sqlesc "$triggers")','$(sqlesc "$body")',$mtime,$uc);
+    "INSERT INTO memories VALUES('$(sqlesc "$slug")','$(sqlesc "$f")','$scope','$(sqlesc "$type")','$(sqlesc "$status")','$(sqlesc "$supersedes")','$(sqlesc "$expires")','$(sqlesc "$title")','$(sqlesc "$desc")','$(sqlesc "$triggers")','$(sqlesc "$confidence")','$(sqlesc "$body")',$mtime,$uc);
      INSERT INTO memories_fts(slug,triggers,description,body) VALUES('$(sqlesc "$slug")','$(sqlesc "$triggers")','$(sqlesc "$desc")','$(sqlesc "$body")');"
 
   while IFS= read -r dst; do

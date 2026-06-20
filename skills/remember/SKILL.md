@@ -50,10 +50,18 @@ Confirm it fires for the intended cue and does NOT over-fire. Tighten triggers i
 either fails. **If the fact is long or spans multiple jobs, split** into a concise
 parent + focused sub-facts linked with `[[wikilinks]]`, one `mem-capture` each.
 
-## 6. Commit
+## 6. Justify it, then commit
+- **`--expected-use` (always set it for project/reference/fleet facts):** one
+  clause naming *when this saves tokens or prevents a mistake* (the failure it
+  prevents). If you can't answer that, the fact is probably trivia or tactical
+  state — don't store it durably. `mem-capture` warns when it's missing.
+- **`--confidence low`** for a hunch/uncertain fact: it then renders as a
+  *"verify before acting"* guardrail instead of an asserted card. Omit for
+  confident facts.
 ```
 ~/.claude/memory/bin/mem-capture --explicit --scope <scope> --type <type> \
   --name <slug> --desc "<recall summary>" --triggers "<cues>" \
+  --expected-use "<the failure this prevents>" [--confidence low] \
   --body "<the fact>" [--why "…"] [--how "…"]
 ```
 `mem-capture` dedups on write (updates a near-duplicate instead of adding) and

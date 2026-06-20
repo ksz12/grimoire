@@ -5,6 +5,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 export MEM_ROOT="$ROOT/sandbox/memory"
 export MEM_DB="$MEM_ROOT/memory.db"
+export MEM_QUIET=1   # silence the capture-time expected_use nudge in tests
 BIN="$ROOT/bin"
 rm -rf "$MEM_ROOT"; mkdir -p "$MEM_ROOT"
 pass=0; fail=0
@@ -98,6 +99,44 @@ uc0="$(sqlite3 "$MEM_DB" "SELECT use_count FROM memories WHERE slug='gcloud-depl
 "$BIN/mem-try" query "push this live" "/Users/kevinzhu/svc" >/dev/null
 uc1="$(sqlite3 "$MEM_DB" "SELECT use_count FROM memories WHERE slug='gcloud-deploy-v2';")"
 ok "mem-try did not bump use_count" "[ \"$uc0\" = \"$uc1\" ]"
+
+echo "== fix1: use_count is not a ranking input =="
+ok "mem-recall ranking dropped use_count" "! grep -q 'use_count' \"$BIN/mem-recall\" || ! grep -q '0.15\\*' \"$BIN/mem-recall\""
+
+echo "== fix2: word-boundary tool matching ('ship' != 'relationship') =="
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name shipit \
+  --desc "shipping releases" --triggers "ship, release" --expected-use "when shipping a release" \
+  --body "Ship via the release script." >/dev/null
+rm -rf "$MEM_ROOT/.injected"
+sub="$("$BIN/mem-recall" tool "git clone git@host:org/relationship.git" "/Users/kevinzhu/svc")"
+ok "trigger 'ship' does NOT match 'relationship'" "! printf '%s' \"\$sub\" | grep -q shipit"
+hitw="$("$BIN/mem-recall" tool "please ship the release now" "/Users/kevinzhu/svc")"
+ok "trigger 'ship' matches the whole word 'ship'" "printf '%s' \"\$hitw\" | grep -q shipit"
+
+echo "== fix3: admission drops weak single-token body matches =="
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name random-note \
+  --desc "misc note about the server" --expected-use "n/a" \
+  --body "The server config lives in etc." >/dev/null
+drop="$("$BIN/mem-recall" query "how does the server identity correlation work" "/Users/kevinzhu/svc")"
+ok "single-token body match dropped (cov<2, no exact trigger)" "! printf '%s' \"\$drop\" | grep -q random-note"
+
+echo "== fix3: per-event char ceiling caps the block =="
+full="$("$BIN/mem-recall" query "deploy ship release gcloud cloud run" "/Users/kevinzhu/svc" | wc -c | tr -d ' ')"
+cap="$(MEM_EVENT_BUDGET=40 "$BIN/mem-recall" query "deploy ship release gcloud cloud run" "/Users/kevinzhu/svc" | wc -c | tr -d ' ')"
+ok "a low MEM_EVENT_BUDGET yields a smaller block" "[ \"$cap\" -lt \"$full\" ]"
+
+echo "== fix6: low-confidence renders as a verify-first guardrail =="
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name hunch-fact \
+  --desc "deployment hunch" --triggers "deploy, ship, release" --confidence low \
+  --expected-use "uncertain deploy detail" --body "Maybe deploys need a manual approval step." >/dev/null
+g="$("$BIN/mem-recall" query "how do we deploy and ship a release" "/Users/kevinzhu/svc")"
+ok "low-confidence memory lands under 'Verify before acting'" "printf '%s' \"\$g\" | grep -q 'Verify before acting'"
+ok "low-confidence memory is NOT asserted as a plain card" "printf '%s' \"\$g\" | grep -q 'verify before acting'"
+
+echo "== fix5: mem-lint warns on missing expected_use =="
+"$BIN/mem-capture" --explicit --scope fleet --type reference --name no-eu \
+  --desc "no expected use" --triggers "widget" --body "x" >/dev/null
+ok "mem-lint flags missing expected_use" "\"$BIN/mem-lint\" 2>&1 | grep -q expected_use"
 
 echo "== consolidate (no-llm path) =="
 "$BIN/mem-consolidate" --no-llm >/dev/null

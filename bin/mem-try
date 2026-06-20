@@ -17,40 +17,64 @@ if [ "$MODE" = "query" ]; then
   echo "query text : $TEXT"
   echo "FTS tokens : ${fq:-(none — would fall back to typed core only)}"
   echo "scope      : global, fleet, project=$PROJ"
+  echo "admission  : inject if coverage>=2 distinct query tokens OR an exact trigger"
   echo "------------------------------------------------------------"
   [ -z "$fq" ] && { echo "(no significant tokens; only the always-on typed core would inject)"; exit 0; }
   fq_esc="$(printf "%s" "$fq" | sed "s/'/''/g")"
-  sqlite3 -separator '|' "$MEM_DB" \
-    "SELECT m.slug, m.scope,
+  qtoks=" $(mem_tokens "$TEXT" | tr '\n' ' ')"
+  raw="$(sqlite3 -separator '|' "$MEM_DB" \
+    "SELECT m.slug, m.scope, COALESCE(m.confidence,''),
             printf('%.2f', bm25(memories_fts,0.0,10.0,3.0,1.0)
                    - CASE WHEN m.path LIKE '%/projects/$PROJ/%' THEN 0.6
-                          WHEN m.scope='fleet' THEN 0.3 ELSE 0 END
-                   - 0.15*m.use_count) AS final
+                          WHEN m.scope='fleet' THEN 0.3 ELSE 0 END) AS final,
+            replace(replace(m.triggers,char(10),char(32)),char(13),char(32)),
+            replace(replace(m.description||' '||m.body,char(10),char(32)),char(13),char(32))
      FROM memories_fts f JOIN memories m ON m.slug=f.slug
      WHERE memories_fts MATCH '$fq_esc' AND m.status='active'
        AND (m.scope IN ('global','fleet') OR m.path LIKE '%/projects/$PROJ/%')
        AND m.type NOT IN ('user','feedback')
-     ORDER BY final ASC;" 2>/dev/null \
-  | awk -F'|' -v k="$K" 'NF{ n++; mark=(n<=k)?" <- would inject":"";
-        printf "  %-28s %-8s score=%-7s%s\n", $1, "("$2")", $3, mark }
-      END{ if(!n) print "  (no matches — this query would surface nothing but the typed core)" }'
+     ORDER BY final ASC;" 2>/dev/null)"
+  n=0
+  while IFS='|' read -r slug scope conf score trig text; do
+    [ -z "$slug" ] && continue
+    n=$((n+1))
+    htext=" $(printf '%s' "$trig $text" | tr '[:upper:]' '[:lower:]') "
+    cov=0; for t in $qtoks; do case "$htext" in *"$t"*) cov=$((cov+1)) ;; esac; done
+    exact=0; oldifs="$IFS"; IFS=','
+    for it in $trig; do
+      nit="$(printf '%s' "$it" | tr '[:upper:]' '[:lower:]' | sed 's/^ *//; s/ *$//')"
+      case "$nit" in *" "*) continue ;; esac
+      case "$qtoks " in *" $nit "*) exact=1; break ;; esac
+    done; IFS="$oldifs"
+    if [ "$cov" -ge 2 ] || [ "$exact" -eq 1 ]; then
+      verd="INJECT"; [ "$conf" = low ] && verd="INJECT(guardrail)"
+      why="cov=$cov$([ "$exact" -eq 1 ] && echo ",exact-trigger")"
+    else
+      verd="drop"; why="cov=$cov (need >=2 or exact trigger)"
+    fi
+    printf "  %-26s %-7s score=%-7s %-16s %s\n" "$slug" "($scope)" "$score" "$verd" "$why"
+  done <<EOF
+$raw
+EOF
+  [ "$n" -eq 0 ] && echo "  (no matches — this query would surface nothing but the typed core)"
   echo
   echo "note: type=user/feedback memories always inject as the typed core (not shown here)."
   exit 0
 fi
 
 if [ "$MODE" = "tool" ]; then
-  cmd="$(printf '%s' "$TEXT" | tr '[:upper:]' '[:lower:]')"
+  ncmd="$(printf ' %s ' "$(printf '%s' "$TEXT" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' ' ' | tr -s ' ')")"
   echo "command    : $TEXT"
+  echo "matching   : whole-word (trigger 'ship' won't match 'relationship')"
   echo "------------------------------------------------------------"
   any=0
   while IFS='|' read -r slug scope trig; do
     [ -z "$slug" ] && continue
     oldifs="$IFS"; IFS=','
     for t in $trig; do
-      tt="$(printf '%s' "$t" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
-      [ ${#tt} -lt 3 ] && continue
-      case "$cmd" in *"$tt"*) printf "  %-28s (%s) matched trigger: '%s'\n" "$slug" "$scope" "$tt"; any=1; break ;; esac
+      ntt="$(printf '%s' "$t" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' ' ' | tr -s ' ' | sed 's/^ *//; s/ *$//')"
+      [ ${#ntt} -lt 3 ] && continue
+      case "$ncmd" in *" $ntt "*) printf "  %-26s (%s) matched trigger: '%s'\n" "$slug" "$scope" "$ntt"; any=1; break ;; esac
     done
     IFS="$oldifs"
   done <<EOF

@@ -415,6 +415,36 @@ These run **offline and review-gated**, same as consolidation — the loop propo
 revisions; I approve them. No automatic mutation of memory based on a noisy
 transcript judgment.
 
+### 3.8 Hardening (from an adversarial design debate)
+
+A cross-model debate (claude vs codex, 3 rounds) stress-tested the shipped system
+and produced a maximal "v4". Most of v4 is open-source-maturity work deferred as
+premature for a single local store (warm-resident daemon, counterfactual-replay
+eval harness, scope fingerprints, full contract schema, on-hot-path embeddings,
+migration framework). The changes that *were* adopted — cheap, high-leverage,
+ethos-fitting — supersede the relevant v1 details above:
+
+- **Admission control (supersedes "inject top-K").** A query hit is injected only
+  if it covers **≥2 distinct query tokens OR matches a trigger exactly** — weak
+  single-common-word body matches are dropped ("inject nothing rather than
+  noise"). A **hard per-event char ceiling** (`MEM_EVENT_BUDGET`, default 1600)
+  caps the whole block; the always-on core is exempt but counts toward it.
+- **`use_count` removed from ranking.** It rewarded *exposure*, not usefulness —
+  a junk-amplifying loop (every injection bumped it, raising its own future rank).
+  Ranking is now bm25 + scope bias + recency tie-break only. The injection log +
+  `/conclude` carry the real signal.
+- **Word-boundary tool matching (supersedes substring).** Action recall matches a
+  trigger against command *tokens*, so `ship` no longer fires on `relationship`.
+- **Guardrail rendering.** A `confidence: low` memory renders under "**Verify
+  before acting**" as a question-shaped guardrail, not an asserted card.
+- **Negative-storage admission.** Capture takes `expected_use` (the failure a
+  memory prevents); `mem-lint` warns when it's missing. Trivia that can't justify
+  itself stays out of the corpus.
+
+The debate's headline lesson, recorded here: **silence is the cheapest correct
+default** — inject less, and only when it clears a bar. What was *not* adopted is
+as important as what was; see the deferred list above.
+
 ---
 
 ## 4. Scoping model (global / project / fleet)
