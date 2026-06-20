@@ -11,8 +11,11 @@ CLAUDE="$HOME_DIR/.claude"
 MEM_ROOT="$CLAUDE/memory"
 MEM_BIN="$MEM_ROOT/bin"
 SETTINGS="$CLAUDE/settings.json"
-NATIVE_MEM="$CLAUDE/projects/-Users-kevinzhu/memory"
-PLIST="$HOME_DIR/Library/LaunchAgents/com.kevinzhu.mem-consolidate.plist"
+# native Claude memory dir for the home-directory project (the migration source),
+# derived from $HOME so this is portable across users.
+HOME_SLUG="$(printf '%s' "$HOME_DIR" | sed 's/[^a-zA-Z0-9]/-/g')"
+NATIVE_MEM="$CLAUDE/projects/$HOME_SLUG/memory"
+PLIST="$HOME_DIR/Library/LaunchAgents/com.grimoire.consolidate.plist"
 TS="$(date -u +%Y%m%d-%H%M%S)"
 HOOK="$MEM_BIN/mem-hook.sh"
 
@@ -95,7 +98,7 @@ cat >"$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.kevinzhu.mem-consolidate</string>
+  <key>Label</key><string>com.grimoire.consolidate</string>
   <key>ProgramArguments</key><array><string>$MEM_BIN/mem-consolidate</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>PATH</key><string>$HOME_DIR/.local/bin:/usr/local/bin:/usr/bin:/bin</string>

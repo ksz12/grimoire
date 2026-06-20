@@ -1,10 +1,17 @@
-# memory-architecture
+# grimoire
 
-Design **and working implementation** of a structured, durable memory system for
-Claude Code — local-first, plain-text, git-friendly, composed from `bash` + `jq`
-+ `sqlite3` with no standing services or network. See **[DESIGN.md](DESIGN.md)**
-for the full rationale, architecture comparison, trade-off matrix, and
-recommendation; this README covers the shipped toolkit.
+**A durable, job-aware memory layer for Claude Code** — local-first, plain-text,
+git-friendly, composed from `bash` + `jq` + `sqlite3` with no standing services
+or network. Markdown files are the source of truth; a disposable SQLite index
+makes recall fast; hooks inject the *right* memory at the *right* moment (by what
+you're typing **and** by the commands you run). See **[DESIGN.md](DESIGN.md)** for
+the full rationale, architecture comparison, and trade-off matrix; this README
+covers the shipped toolkit.
+
+> **Status / scope.** Built for one person's Claude Code setup and shared in case
+> it's useful. Claude Code is the *reference* (and only) adapter — the recall
+> engine is harness-agnostic in principle, but cross-harness parity isn't proven.
+> Licensed MIT (see [LICENSE](LICENSE)).
 
 ## What it does
 

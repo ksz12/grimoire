@@ -55,7 +55,7 @@ real gap, and it's not a substrate problem — it's a process problem.
 
 ### 1.3 Current system, precisely
 
-- Files: `~/.claude/projects/-Users-kevinzhu/memory/<slug>.md`, one fact each.
+- Files: `~/.claude/projects/-Users-you/memory/<slug>.md`, one fact each.
 - Frontmatter: `name`, `description` (the *only* field used for recall
   relevance), `metadata.type ∈ {user, feedback, project, reference}`, plus
   `node_type` and `originSessionId`.
@@ -464,7 +464,7 @@ JSON from shared `tasks/` and `index.json`.
     inbox/       append-only    — per-session contributions, pre-consolidation
 ```
 
-(Today's `projects/-Users-kevinzhu/memory/` becomes `global/` — it's really
+(Today's `projects/-Users-you/memory/` becomes `global/` — it's really
 user-global, not project-scoped. That rename *is* the migration's first step.)
 
 ### 4.2 Precedence / override
@@ -580,7 +580,7 @@ inbox+consolidator = safe concurrent contribution. The key insight is that
 it composes cleanly with the rest.
 
 ### 6.4 Migration sketch (from today)
-1. **Rename** `projects/-Users-kevinzhu/memory/` → `memory/global/`. (It's
+1. **Rename** `projects/-Users-you/memory/` → `memory/global/`. (It's
    user-global, not project-scoped.) Pure `git mv`; nothing else changes yet.
 2. **Add lifecycle fields** to frontmatter as optional (`status` defaults
    active). Backward-compatible; current recall still works.
