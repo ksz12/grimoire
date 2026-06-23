@@ -46,13 +46,13 @@ bin/
   mem-try          READ-ONLY recall preview — "what would this prompt/command surface, and why?"
   mem-lint         static checks: generic/short/stopword triggers, over-budget bodies
 install.sh         take it live in ~/.claude (idempotent; --uninstall reverts)
-test.sh            end-to-end sandbox tests (19 checks; touches nothing under ~/.claude)
+test.sh            end-to-end sandbox tests (27 checks; touches nothing under ~/.claude)
 ```
 
 ## Install / use
 
 ```sh
-./test.sh                  # 12 end-to-end checks against a sandbox
+./test.sh                  # 27 end-to-end checks against a sandbox
 ./install.sh               # go live: migrate memory, wire hooks, schedule consolidator
 ./install.sh --uninstall   # remove hooks + schedule, restore native memory path
 
@@ -64,6 +64,62 @@ test.sh            end-to-end sandbox tests (19 checks; touches nothing under ~/
 Install backs up real memory to `~/.claude/backups/` before moving it, leaves a
 symlink at the native path as a baseline, and adds its hooks *alongside* the
 existing fleet hooks (never replacing them).
+
+## Examples
+
+### 1. Remember something (capture)
+Mid-session, just tell Claude — the `/remember` skill routes it through the
+toolkit (picks scope/type, auto-suggests + tests triggers, dedups, lints):
+
+```
+/remember we deploy the api service with `gcloud run deploy api`, never npm deploy
+```
+
+Or call the CLI directly:
+
+```sh
+mem-capture --explicit --scope project --type project --name api-deploy \
+  --desc "how to deploy the api service" \
+  --triggers "deploy, ship, release, push live, gcloud, cloud run" \
+  --expected-use "when deploying — prevents using the wrong command" \
+  --body "Deploy via: gcloud run deploy api --region us-central1 (after cloudbuild)."
+# -> committed: ~/.claude/memory/projects/<repo>/api-deploy.md  (+ reindex)
+```
+
+### 2. See what recall *would* surface (before trusting it)
+`mem-try` is read-only — perfect for tuning triggers:
+
+```sh
+$ mem-try query "can you push this live"
+  api-deploy   (project)  score=-2.10  INJECT   cov=1,exact-trigger   # "push live" alias hit
+
+$ mem-try tool "gcloud run deploy api --region us-central1"
+  api-deploy   (project) matched trigger: 'gcloud'                    # fires on the command itself
+```
+
+### 3. What Claude sees in a session
+Once installed, hooks inject the relevant memory automatically. A prompt like
+"ship the latest build" yields, in-context:
+
+```
+<recalled-memories source="structured-memory">
+## Always-applies (global preferences)
+- [style-guide] Be critical and direct; state a clear definition of done...
+## Relevant to this task
+- [api-deploy] (project/...) Deploy via: gcloud run deploy api --region us-central1 ...
+</recalled-memories>
+```
+
+### 4. Review what Claude inferred, and groom the store
+Inferred memories (e.g. from `/conclude`) wait in an inbox — nothing the model
+guesses goes live without you:
+
+```sh
+mem-review list                       # pending inbox + consolidation proposals
+mem-review approve <file> --scope global
+mem-consolidate                       # offline: dedup, cluster, flush, expire (review-gated)
+mem-lint                              # health: generic triggers, over-budget bodies
+```
 
 ## Granularity & triggers
 
